@@ -62,7 +62,7 @@
       "RMSE_Std": 0.0007992740271388972,
       "MAE_Mean": 0.003441942818798461,
       "MAPE_Mean": 0.30995659446242624,
-      "DA_Mean": NaN
+      "DA_Mean": null
     },
     {
       "Mô hình": "Prophet (Đơn lẻ)",
@@ -96,5 +96,76 @@
       "MAPE_Mean": 0.3201584605898073,
       "DA_Mean": 51.75112612612613
     }
-  ]
+  ],
+  "statistical_tests": {
+    "candidate_model": "Hybrid + Vĩ mô (Full)",
+    "dm_comparisons": [
+      {
+        "baseline_model": "Prophet (Đơn lẻ)",
+        "baseline_col": "Prophet",
+        "n_obs": 456,
+        "dm_stat": -22.5248,
+        "p_value": 1e-06,
+        "significant_95": true,
+        "significant_99": true,
+        "significance_code": "*** (p < 0.01)",
+        "candidate_better": true,
+        "loss_reduction_pct": 88.48,
+        "conclusion": "Hybrid vượt trội có ý nghĩa thống kê (*** (p < 0.01), giảm 88.5% RMSE)."
+      },
+      {
+        "baseline_model": "LSTM (Đơn lẻ)",
+        "baseline_col": "LSTM",
+        "n_obs": 456,
+        "dm_stat": -6.4672,
+        "p_value": 1e-06,
+        "significant_95": true,
+        "significant_99": true,
+        "significance_code": "*** (p < 0.01)",
+        "candidate_better": true,
+        "loss_reduction_pct": 21.07,
+        "conclusion": "Hybrid vượt trội có ý nghĩa thống kê (*** (p < 0.01), giảm 21.1% RMSE)."
+      },
+      {
+        "baseline_model": "Hybrid (Thuần kỹ thuật)",
+        "baseline_col": "Hybrid_Tech",
+        "n_obs": 456,
+        "dm_stat": -0.6365,
+        "p_value": 0.524762,
+        "significant_95": false,
+        "significant_99": false,
+        "significance_code": "ns (p ≥ 0.10)",
+        "candidate_better": true,
+        "loss_reduction_pct": 0.14,
+        "conclusion": "Hybrid có sai số thấp hơn (-0.1% RMSE) nhưng chênh lệch chưa vượt ngưỡng 95%."
+      },
+      {
+        "baseline_model": "Naive Baseline",
+        "baseline_col": "Naive",
+        "n_obs": 456,
+        "dm_stat": 0.4229,
+        "p_value": 0.672533,
+        "significant_95": false,
+        "significant_99": false,
+        "significance_code": "ns (p ≥ 0.10)",
+        "candidate_better": false,
+        "loss_reduction_pct": -0.27,
+        "conclusion": "Tương đương thống kê với chuẩn Random-Walk / Baseline (không khác biệt ở mức 95%)."
+      }
+    ],
+    "uncertainty_calibration": {
+      "method": "MC Dropout + Split Conformal (ACI)",
+      "conformal_q95": 1.8198,
+      "effective_q95_mean": 2.089,
+      "nominal_pct": 95.0,
+      "picp_pct": 94.96,
+      "coverage_gap_pct": -0.04,
+      "mpiw": 0.0213,
+      "pinaw_pct": 12.03,
+      "relative_width_pct": 1.86,
+      "covered_sessions": 433,
+      "total_sessions": 456,
+      "calibration_grade": "Hiệu chuẩn Chuẩn xác (Well-Calibrated)"
+    }
+  }
 }

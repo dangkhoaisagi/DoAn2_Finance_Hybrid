@@ -51,6 +51,8 @@ import PortfolioTab from "@/components/PortfolioTab";
 import QuantReportModal from "@/components/QuantReportModal";
 import Footer from "@/components/Footer";
 
+const DEFAULT_WATCHLIST = ["VCB.VN", "FPT.VN", "HPG.VN", "GC=F"];
+
 export default function FinQuantProApp() {
   const [isDark, setIsDark] = useState<boolean>(true);
   const [activeTab, setActiveTab] = useState<NavTab>("forecast");
@@ -75,11 +77,14 @@ export default function FinQuantProApp() {
   const [liveTicker, setLiveTicker] = useState<string>("VNM.VN");
   const [liveYears, setLiveYears] = useState<number>(5);
   const [liveHorizon, setLiveHorizon] = useState<number>(14);
+  const [liveForceRetrain, setLiveForceRetrain] = useState<boolean>(false);
+  const [liveUseMacro, setLiveUseMacro] = useState<boolean>(true);
   const [liveLoading, setLiveLoading] = useState<boolean>(false);
   const [liveJob, setLiveJob] = useState<LiveJobStatus | null>(null);
   const [liveError, setLiveError] = useState<string | null>(null);
   const [liveResult, setLiveResult] = useState<LiveForecastResponse | null>(null);
   const pollTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const activeJobIdRef = useRef<string | null>(null);
 
   const [marketStocks, setMarketStocks] = useState<MarketStockItem[]>([]);
   const [marketOverview, setMarketOverview] = useState<MarketOverviewResponse | null>(null);
@@ -89,7 +94,7 @@ export default function FinQuantProApp() {
   const [portfolioTickers, setPortfolioTickers] = useState<string[] | undefined>(undefined);
   const [portfolioCapital, setPortfolioCapital] = useState<number>(100_000_000);
   const [activeStock, setActiveStock] = useState<MarketStockItem | null>(null);
-  const [watchlist, setWatchlist] = useState<string[]>(["VCB.VN", "FPT.VN", "HPG.VN", "GC=F"]);
+  const [watchlist, setWatchlist] = useState<string[]>(DEFAULT_WATCHLIST);
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [drawerPrompt, setDrawerPrompt] = useState<string | null>(null);
 
@@ -162,20 +167,34 @@ export default function FinQuantProApp() {
         const parsed = JSON.parse(savedWl);
         if (Array.isArray(parsed)) setWatchlist(parsed);
       }
-      const savedTok = localStorage.getItem("finquant_auth_token");
+      const savedTok =
+        localStorage.getItem("finquant_auth_token") ||
+        sessionStorage.getItem("finquant_auth_token");
       if (savedTok) {
         setAuthToken(savedTok);
         fetch("/api/auth/me", { headers: { Authorization: `Bearer ${savedTok}` } })
           .then((r) => (r.ok ? r.json() : null))
           .then((d) => {
+            if (d?.db) setDbStatus(d.db);
             if (d?.user) {
               setAuthUser(d.user);
               if (d.user.is_admin) {
                 setActiveTab("admin");
               }
+              const nextWl = Array.isArray(d.watchlist) ? d.watchlist : [];
+              setWatchlist(nextWl);
+              try {
+                localStorage.setItem("finquant_watchlist", JSON.stringify(nextWl));
+              } catch {}
+            } else {
+              // Token đã hết hạn, bị thu hồi hoặc tài khoản bị khóa -> xóa sạch trạng thái cục bộ
+              setAuthToken(null);
+              setAuthUser(null);
+              try {
+                localStorage.removeItem("finquant_auth_token");
+                sessionStorage.removeItem("finquant_auth_token");
+              } catch {}
             }
-            if (d?.db) setDbStatus(d.db);
-            if (Array.isArray(d?.watchlist) && d.watchlist.length > 0) setWatchlist(d.watchlist);
           })
           .catch(() => {});
       } else {
@@ -281,10 +300,15 @@ export default function FinQuantProApp() {
     );
   };
 
-  const stopLivePolling = () => {
+  const stopLivePolling = (cancelServerJob = true) => {
     if (pollTimerRef.current) {
       clearInterval(pollTimerRef.current);
       pollTimerRef.current = null;
+    }
+    const runningId = activeJobIdRef.current;
+    activeJobIdRef.current = null;
+    if (cancelServerJob && runningId) {
+      fetch(`/api/live-forecast/jobs/${runningId}/cancel`, { method: "POST" }).catch(() => {});
     }
     setLiveLoading(false);
   };
@@ -322,7 +346,13 @@ export default function FinQuantProApp() {
       const startRes = await fetch("/api/live-forecast/jobs", {
         method: "POST",
         headers: reqHeaders,
-        body: JSON.stringify({ ticker: sym, years: liveYears, horizon: liveHorizon }),
+        body: JSON.stringify({
+          ticker: sym,
+          years: liveYears,
+          horizon: liveHorizon,
+          force_retrain: liveForceRetrain,
+          use_macro: liveUseMacro,
+        }),
       });
 
       if (startRes.status === 404) {
@@ -338,7 +368,13 @@ export default function FinQuantProApp() {
         const directRes = await fetch("/api/live-forecast", {
           method: "POST",
           headers: reqHeaders,
-          body: JSON.stringify({ ticker: sym, years: liveYears, horizon: liveHorizon }),
+          body: JSON.stringify({
+            ticker: sym,
+            years: liveYears,
+            horizon: liveHorizon,
+            force_retrain: liveForceRetrain,
+            use_macro: liveUseMacro,
+          }),
         });
         const directData = await safeJson(directRes);
         if (!directRes.ok) {
@@ -355,6 +391,7 @@ export default function FinQuantProApp() {
       }
 
       const jobId = startData.job_id as string;
+      activeJobIdRef.current = jobId;
       const poll = async () => {
         try {
           const r = await fetch(`/api/live-forecast/jobs/${jobId}`);
@@ -365,14 +402,16 @@ export default function FinQuantProApp() {
           setLiveJob(st as LiveJobStatus);
           if (st.status === "done" && st.result) {
             setLiveResult(st.result as LiveForecastResponse);
-            stopLivePolling();
+            stopLivePolling(false);
+          } else if (st.status === "cancelled") {
+            stopLivePolling(false);
           } else if (st.status === "error") {
             setLiveError(st.error || "Lỗi khi huấn luyện dự báo trực tuyến.");
-            stopLivePolling();
+            stopLivePolling(false);
           }
         } catch (err: unknown) {
           setLiveError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
-          stopLivePolling();
+          stopLivePolling(false);
         }
       };
 
@@ -453,9 +492,12 @@ export default function FinQuantProApp() {
           }
           setAuthUser(null);
           setAuthToken(null);
+          setWatchlist(DEFAULT_WATCHLIST);
           if (activeTab === "admin") setActiveTab("forecast");
           try {
             localStorage.removeItem("finquant_auth_token");
+            sessionStorage.removeItem("finquant_auth_token");
+            localStorage.removeItem("finquant_watchlist");
           } catch {}
         }}
       />
@@ -588,6 +630,10 @@ export default function FinQuantProApp() {
             setLiveYears={setLiveYears}
             liveHorizon={liveHorizon}
             setLiveHorizon={setLiveHorizon}
+            liveForceRetrain={liveForceRetrain}
+            setLiveForceRetrain={setLiveForceRetrain}
+            liveUseMacro={liveUseMacro}
+            setLiveUseMacro={setLiveUseMacro}
             liveLoading={liveLoading}
             liveJob={liveJob}
             liveError={liveError}
@@ -855,7 +901,7 @@ export default function FinQuantProApp() {
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         dbStatus={dbStatus}
-        onSuccess={(tok, usr) => {
+        onSuccess={(tok, usr, remember = true) => {
           setAuthToken(tok);
           setAuthUser(usr);
           if (usr.is_admin) {
@@ -864,15 +910,23 @@ export default function FinQuantProApp() {
             setActiveTab("forecast");
           }
           try {
-            localStorage.setItem("finquant_auth_token", tok);
+            if (remember) {
+              localStorage.setItem("finquant_auth_token", tok);
+              sessionStorage.removeItem("finquant_auth_token");
+            } else {
+              sessionStorage.setItem("finquant_auth_token", tok);
+              localStorage.removeItem("finquant_auth_token");
+            }
           } catch {}
           fetch("/api/auth/me", { headers: { Authorization: `Bearer ${tok}` } })
             .then((r) => (r.ok ? r.json() : null))
             .then((d) => {
               if (d?.db) setDbStatus(d.db);
-              if (Array.isArray(d?.watchlist) && d.watchlist.length > 0) {
-                setWatchlist(d.watchlist);
-              }
+              const nextWl = Array.isArray(d?.watchlist) ? d.watchlist : [];
+              setWatchlist(nextWl);
+              try {
+                localStorage.setItem("finquant_watchlist", JSON.stringify(nextWl));
+              } catch {}
             })
             .catch(() => {});
         }}

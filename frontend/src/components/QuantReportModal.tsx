@@ -253,6 +253,34 @@ export default function QuantReportModal({
                   {bmDetail.summary.macro_features.join(", ")}).
                 </p>
               )}
+              {bmDetail.summary.statistical_tests && (
+                <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-700">
+                  <div className="font-extrabold uppercase text-slate-800">
+                    Kiểm định Thống kê Diebold–Mariano (HLN) &amp; Hiệu chuẩn Split Conformal CI 95%
+                  </div>
+                  <div className="mt-1">
+                    • <b>PICP 95%:</b>{" "}
+                    {bmDetail.summary.statistical_tests.uncertainty_calibration?.picp_pct.toFixed(2)}% (
+                    {bmDetail.summary.statistical_tests.uncertainty_calibration?.covered_sessions}/
+                    {bmDetail.summary.statistical_tests.uncertainty_calibration?.total_sessions} phiên) •{" "}
+                    <b>PINAW:</b>{" "}
+                    {bmDetail.summary.statistical_tests.uncertainty_calibration?.pinaw_pct.toFixed(2)}%
+                    {bmDetail.summary.statistical_tests.uncertainty_calibration?.conformal_q95 != null && (
+                      <>
+                        {" "}• <b>Conformal q95:</b>{" "}
+                        {bmDetail.summary.statistical_tests.uncertainty_calibration.conformal_q95.toFixed(2)}
+                      </>
+                    )}{" "}
+                    — <i>{bmDetail.summary.statistical_tests.uncertainty_calibration?.calibration_grade}</i>
+                  </div>
+                  {bmDetail.summary.statistical_tests.dm_comparisons?.slice(0, 2).map((dm) => (
+                    <div key={dm.baseline_col} className="mt-0.5 font-mono text-[11px]">
+                      • vs {dm.baseline_model}: DM = {dm.dm_stat.toFixed(3)}, p ={" "}
+                      {dm.p_value <= 0.0001 ? "<0.0001" : dm.p_value.toFixed(4)} ({dm.significance_code})
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
           ) : isLive ? (
             <div>

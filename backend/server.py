@@ -18,8 +18,23 @@ from starlette.responses import JSONResponse, Response, StreamingResponse
 from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 
+import sys as _sys
+
 BASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if BASE_DIR not in _sys.path:
+    _sys.path.insert(0, BASE_DIR)
 ARTIFACTS_DIR = os.path.join(BASE_DIR, "artifacts")
+
+from backend.routes import build_all_routes
+from backend.services.alert_notifier import (
+    check_alert_condition,
+    dispatch_triggered_user_alerts,
+    start_proactive_alert_daemon,
+)
+from backend.services.ml_forecast_service import run_upgraded_live_forecast_locked
+from backend.services.portfolio_service import optimize_multi_asset_portfolio
+from backend.services.quant_stats import compute_benchmark_statistical_report
+from backend.services.rate_limiter import GLOBAL_RATE_LIMITER, RateLimitMiddleware
 
 BENCHMARK_LIST = [
     {
@@ -60,6 +75,7 @@ LIVE_FEATURE_COLS = [
 
 # Bộ nhớ đệm TTL 30 phút (tối đa 8 mã) giúp đổi tab/tham số hiển thị không phải train lại
 _LIVE_CACHE: OrderedDict = OrderedDict()
+_LIVE_CACHE_LOCK = threading.Lock()
 _CACHE_TTL_SEC = 1800
 _CACHE_MAX_ITEMS = 8
 
@@ -118,12 +134,12 @@ _TOTAL_API_REQS = 0
 _TOTAL_API_ERRS = 0
 _LATENCY_SAMPLES: deque = deque(maxlen=28)
 _ENDPOINT_HITS: dict[str, list[float]] = {
-    "/api/market-overview": [18, 42.0],
-    "/api/benchmarks": [24, 14.5],
-    "/api/community": [15, 68.0],
-    "/api/live-forecast": [6, 380.0],
-    "/api/portfolio": [8, 35.0],
-    "/api/auth & /api/admin": [12, 54.0],
+    "/api/market-overview": [0, 0.0],
+    "/api/benchmarks": [0, 0.0],
+    "/api/community": [0, 0.0],
+    "/api/live-forecast": [0, 0.0],
+    "/api/portfolio": [0, 0.0],
+    "/api/auth & /api/admin": [0, 0.0],
 }
 
 
@@ -278,6 +294,7 @@ def _compute_live_forward_forecast(ticker: str, folder: str, mape_ref: float = 1
             if df_y is not None and len(df_y) >= 25:
                 df_y = df_y.dropna(subset=["Close"]).reset_index()
                 df_y = df_y.rename(columns={df_y.columns[0]: "Date"})
+                df_y = _adjust_unadjusted_vn_splits(df_y, ticker)
                 bars = _df_to_history(df_y, 90)
                 if len(bars) >= 2:
                     c1, c0 = float(bars[-1]["close"]), float(bars[-2]["close"])
@@ -491,10 +508,11 @@ def _compute_live_forward_forecast(ticker: str, folder: str, mape_ref: float = 1
         )
 
     confidence_pct = round(float(np.clip(97.5 - (mape_ref or 1.1) * 2.2 - sigma_d * 60.0, 86.0, 97.2)), 1)
-    buy_low = t1_pt["ci_lower"]
-    buy_high = round((last_close + t1_pt["ci_lower"]) * 0.5, dec)
+    b_a = float(t1_pt["ci_lower"])
+    b_b = round((last_close + float(t1_pt["ci_lower"])) * 0.5, dec)
+    buy_low, buy_high = min(b_a, b_b), max(b_a, b_b)
     target_px = max(pred_t1, t1_pt["ci_upper"])
-    stop_loss_px = round(t1_pt["ci_lower"] * (0.992 if not is_small else 0.997), dec)
+    stop_loss_px = round(min(buy_low, float(t1_pt["ci_lower"])) * (0.992 if not is_small else 0.997), dec)
 
     # Chuẩn bị 45 phiên lịch sử gần nhất kèm SMA20, EMA50, RSI14, MACD cho đồ thị nối tiếp
     tail_n = min(45, n_obs)
@@ -588,6 +606,10 @@ async def list_benchmarks(_request: Request):
             naive = metrics.get("Naive Baseline", {})
             bt = summary["backtest"]["hybrid"]
             bh = summary["backtest"]["buy_and_hold"]
+            stat_rep = summary.get("statistical_tests") or {}
+            cal_rep = stat_rep.get("uncertainty_calibration") or {}
+            dm_list = stat_rep.get("dm_comparisons") or []
+            dm_pro = next((d for d in dm_list if d.get("baseline_col") == "Prophet"), None)
             last_close = None
             spark = []
             ohlcv_path = os.path.join(ARTIFACTS_DIR, item["folder"], "full_ohlcv_features.csv")
@@ -616,6 +638,10 @@ async def list_benchmarks(_request: Request):
                 "bh_return_pct": _clean_float(bh.get("Total_Return_%")),
                 "bh_sharpe": _clean_float(bh.get("Sharpe_Ratio")),
                 "bh_max_dd": _clean_float(bh.get("Max_Drawdown_%")),
+                "picp_95": _clean_float(cal_rep.get("picp_pct")),
+                "pinaw_95": _clean_float(cal_rep.get("pinaw_pct")),
+                "dm_stat_vs_prophet": _clean_float(dm_pro.get("dm_stat")) if dm_pro else None,
+                "dm_pvalue_vs_prophet": _clean_float(dm_pro.get("p_value")) if dm_pro else None,
             })
     summary_xlsx = None
     for name in ("Tong_Hop_Ket_Qua_4_Ma_V2.xlsx", "Tong_Hop_Ket_Qua_4_Ma.xlsx"):
@@ -656,6 +682,8 @@ def _build_benchmark_detail(folder: str):
         summary = _sanitize_obj(json.load(f))
 
     pred_df = pd.read_csv(pred_path)
+    if not summary.get("statistical_tests"):
+        summary["statistical_tests"] = _sanitize_obj(compute_benchmark_statistical_report(pred_df))
     ohlcv_df = pd.read_csv(ohlcv_path).tail(200).reset_index(drop=True)
 
     pred_cols = {
@@ -725,10 +753,27 @@ async def get_benchmark_detail(request: Request):
     if folder not in valid_folders:
         return JSONResponse({"error": f"Không tìm thấy mã chuẩn '{folder}'."}, status_code=404)
 
+    if request.query_params.get("refresh") in ("1", "true"):
+        with _BENCH_CACHE_LOCK:
+            _BENCH_CACHE.pop(folder, None)
+        with _FORWARD_CACHE_LOCK:
+            _FORWARD_CACHE.pop(folder, None)
+
     payload = await asyncio.to_thread(_build_benchmark_detail, folder)
     if payload is None:
         return JSONResponse({"error": f"Thiếu dữ liệu tại artifacts/{folder}."}, status_code=404)
-    return JSONResponse(payload)
+    try:
+        hyb_m = (payload.get("summary") or {}).get("final_test_metrics", {}).get("Hybrid + Vĩ mô (Full)", {})
+        mape_ref = float(hyb_m.get("MAPE") or 1.2)
+        fwd = await asyncio.to_thread(
+            _compute_live_forward_forecast,
+            valid_folders[folder]["ticker"],
+            folder,
+            mape_ref,
+        )
+        return JSONResponse({**payload, "live_forward": _sanitize_obj(fwd)})
+    except Exception:
+        return JSONResponse(payload)
 
 
 async def download_benchmark_csv(request: Request):
@@ -750,26 +795,190 @@ async def download_benchmark_csv(request: Request):
     )
 
 
-def _run_live_pipeline_sync(symbol: str, n_years: int, n_future: int, progress=None):
+class _JobCancelledError(Exception):
+    """Ngoại lệ nội bộ dùng để ngắt sớm tác vụ Live Forecast khi người dùng bấm hủy."""
+
+
+def _adjust_unadjusted_vn_splits(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Tự động phát hiện và điều chỉnh hồi tố các phiên chia tách / trả cổ tức bằng cổ phiếu chưa điều chỉnh của mã .VN trên Yahoo Finance."""
+    sym_u = str(symbol or "").strip().upper()
+    if not (sym_u.endswith(".VN") or (len(sym_u) == 3 and sym_u.isalnum())):
+        return df
+    if df is None or len(df) < 5 or "Close" not in df.columns:
+        return df
+    out = df.copy().reset_index(drop=True)
+    closes = pd.to_numeric(out["Close"], errors="coerce").values
+    opens = pd.to_numeric(out["Open"], errors="coerce").values if "Open" in out.columns else closes.copy()
+    highs = pd.to_numeric(out["High"], errors="coerce").values if "High" in out.columns else closes.copy()
+    lows = pd.to_numeric(out["Low"], errors="coerce").values if "Low" in out.columns else closes.copy()
+    for i in range(1, len(out)):
+        c_prev = float(closes[i - 1]) if np.isfinite(closes[i - 1]) else 0.0
+        c_cur = float(closes[i]) if np.isfinite(closes[i]) else 0.0
+        o_cur = float(opens[i]) if np.isfinite(opens[i]) and opens[i] > 0 else c_cur
+        h_cur = float(highs[i]) if np.isfinite(highs[i]) and highs[i] > 0 else c_cur
+        l_cur = float(lows[i]) if np.isfinite(lows[i]) and lows[i] > 0 else c_cur
+        if c_prev <= 0 or c_cur <= 0:
+            continue
+        drop_ratio = c_prev / c_cur
+        intraday_move = (h_cur - l_cur) / max(c_cur, 1e-9)
+        # Biên độ tối đa 1 phiên sàn HOSE/HNX/UPCoM là 7% - 15%. Sụt qua đêm > 20% với biên trong ngày bình thường là chia tách/cổ tức cổ phiếu.
+        if drop_ratio > 1.20 and intraday_move < 0.15:
+            ref_post = o_cur if (o_cur > 0 and abs(c_prev / o_cur - drop_ratio) < 0.12) else c_cur
+            factor = round(c_prev / ref_post, 4)
+            if factor > 1.15:
+                for col in ("Open", "High", "Low", "Close", "Adj Close"):
+                    if col in out.columns:
+                        out.loc[: i - 1, col] = pd.to_numeric(out.loc[: i - 1, col], errors="coerce") / factor
+                if "Volume" in out.columns:
+                    out.loc[: i - 1, "Volume"] = pd.to_numeric(out.loc[: i - 1, "Volume"], errors="coerce") * factor
+                closes = pd.to_numeric(out["Close"], errors="coerce").values
+                opens = pd.to_numeric(out["Open"], errors="coerce").values if "Open" in out.columns else closes.copy()
+                highs = pd.to_numeric(out["High"], errors="coerce").values if "High" in out.columns else closes.copy()
+                lows = pd.to_numeric(out["Low"], errors="coerce").values if "Low" in out.columns else closes.copy()
+    return out
+
+
+def _calc_directional_accuracy(y_true, y_pred, y_prev) -> float:
+    actual_diff = np.asarray(y_true, dtype=float) - np.asarray(y_prev, dtype=float)
+    pred_diff = np.asarray(y_pred, dtype=float) - np.asarray(y_prev, dtype=float)
+    non_flat = np.abs(actual_diff) > 1e-9
+    if not np.any(non_flat):
+        return 50.0
+    return float(np.mean(np.sign(actual_diff[non_flat]) == np.sign(pred_diff[non_flat])) * 100.0)
+
+
+def _fit_predict_prophet_map_fallback(ds_train, y_train, ds_pred, cps: float = 0.05) -> pd.DataFrame:
+    """Giải nghiệm MAP của Stan Prophet bằng L-BFGS-B khi cmdstanpy gặp lỗi DLL trên Windows."""
+    from scipy.optimize import minimize
+
+    ds_tr = pd.to_datetime(pd.Series(ds_train)).reset_index(drop=True)
+    ds_pr = pd.to_datetime(pd.Series(ds_pred)).reset_index(drop=True)
+    y_arr = np.asarray(y_train, dtype=np.float64)
+    y_scale = float(np.max(np.abs(y_arr))) or 1.0
+    y_s = y_arr / y_scale
+
+    t0 = ds_tr.iloc[0]
+    t_span = float((ds_tr.iloc[-1] - t0).total_seconds()) or 86400.0
+    t_tr = (ds_tr - t0).dt.total_seconds().values.astype(np.float64) / t_span
+    t_pr = (ds_pr - t0).dt.total_seconds().values.astype(np.float64) / t_span
+
+    n_tr = len(t_tr)
+    n_cp = min(25, max(1, int(n_tr * 0.8) - 2))
+    cp_idx = np.linspace(1, max(1, int(n_tr * 0.8) - 1), n_cp, dtype=int)
+    s_cp = t_tr[cp_idx]
+    A_tr = (t_tr[:, None] >= s_cp[None, :]).astype(np.float64) * (t_tr[:, None] - s_cp[None, :])
+    A_pr = (t_pr[:, None] >= s_cp[None, :]).astype(np.float64) * (t_pr[:, None] - s_cp[None, :])
+
+    def _fourier(ds_s):
+        days = (ds_s - pd.Timestamp("1970-01-01")).dt.total_seconds().values / 86400.0
+        cols = []
+        for k_i in range(1, 11):
+            ang = 2.0 * np.pi * k_i * days / 365.25
+            cols.extend([np.sin(ang), np.cos(ang)])
+        for k_i in range(1, 4):
+            ang = 2.0 * np.pi * k_i * days / 7.0
+            cols.extend([np.sin(ang), np.cos(ang)])
+        return np.column_stack(cols)
+
+    X_tr = _fourier(ds_tr)
+    X_pr = _fourier(ds_pr)
+    n_seas = X_tr.shape[1]
+
+    p0 = np.zeros(2 + n_cp + n_seas, dtype=np.float64)
+    p0[0] = float(y_s[-1] - y_s[0])
+    p0[1] = float(y_s[0])
+    sigma_obs = max(1e-3, float(np.std(np.diff(y_s))) if n_tr > 2 else 0.02)
+    eps = 1e-7
+
+    def _obj(params):
+        k_v, m_v = params[0], params[1]
+        delta = params[2 : 2 + n_cp]
+        beta = params[2 + n_cp :]
+        pred = (k_v * t_tr + m_v) + A_tr @ delta + X_tr @ beta
+        err = pred - y_s
+        inv_s2 = 1.0 / (sigma_obs * sigma_obs)
+        abs_d = np.sqrt(delta * delta + eps * eps)
+        loss = (
+            0.5 * inv_s2 * float(np.dot(err, err))
+            + (1.0 / cps) * float(np.sum(abs_d))
+            + 0.005 * float(np.dot(beta, beta))
+        )
+        grad = np.empty_like(params)
+        ce = inv_s2 * err
+        grad[0] = float(np.dot(ce, t_tr))
+        grad[1] = float(np.sum(ce))
+        grad[2 : 2 + n_cp] = A_tr.T @ ce + (1.0 / cps) * (delta / abs_d)
+        grad[2 + n_cp :] = X_tr.T @ ce + 0.01 * beta
+        return loss, grad
+
+    res = minimize(_obj, p0, method="L-BFGS-B", jac=True, options={"maxiter": 250})
+    p_opt = res.x
+    trend_pr = ((p_opt[0] * t_pr + p_opt[1]) + A_pr @ p_opt[2 : 2 + n_cp]) * y_scale
+    yhat_pr = trend_pr + (X_pr @ p_opt[2 + n_cp :]) * y_scale
+    return pd.DataFrame({"ds": ds_pr, "trend": trend_pr, "yhat": yhat_pr})
+
+
+def _fit_predict_prophet_safe(ds_train, y_train, ds_pred, cps: float = 0.05) -> pd.DataFrame:
+    try:
+        from prophet import Prophet
+
+        m = Prophet(
+            changepoint_prior_scale=cps,
+            yearly_seasonality=True,
+            weekly_seasonality=True,
+            daily_seasonality=False,
+        )
+        m.fit(pd.DataFrame({"ds": ds_train, "y": y_train}))
+        return m.predict(pd.DataFrame({"ds": ds_pred}))[["ds", "trend", "yhat"]]
+    except Exception:
+        return _fit_predict_prophet_map_fallback(ds_train, y_train, ds_pred, cps=cps)
+
+
+def _run_live_pipeline_sync(
+    symbol: str,
+    n_years: int,
+    n_future: int,
+    progress=None,
+    cancel_event: threading.Event | None = None,
+    force_retrain: bool = False,
+    use_macro: bool = True,
+):
+    def check_cancelled():
+        if cancel_event is not None and cancel_event.is_set():
+            raise _JobCancelledError("Tác vụ dự báo đã được dừng theo yêu cầu.")
+
     def report(pct: int, stage: str):
+        check_cancelled()
         if progress is not None:
             try:
                 progress(pct, stage)
             except Exception:
                 pass
 
-    cache_key = (symbol, n_years, n_future)
+    cache_key = (symbol, n_years, n_future, bool(use_macro))
     now = time.time()
-    if cache_key in _LIVE_CACHE:
-        ts_saved, cached_payload = _LIVE_CACHE[cache_key]
-        if now - ts_saved < _CACHE_TTL_SEC:
-            _LIVE_CACHE.move_to_end(cache_key)
-            report(100, "Lấy kết quả từ bộ nhớ đệm (cache 30 phút)")
-            return cached_payload
+    if not force_retrain:
+        with _LIVE_CACHE_LOCK:
+            if cache_key in _LIVE_CACHE:
+                ts_saved, cached_payload = _LIVE_CACHE[cache_key]
+                if now - ts_saved < _CACHE_TTL_SEC:
+                    _LIVE_CACHE.move_to_end(cache_key)
+                    report(100, "Lấy kết quả từ bộ nhớ đệm RAM (cache 30 phút)")
+                    return {**cached_payload, "fast_cache_hit": True, "inference_ms": 1.0}
 
     report(3, "Đang chờ tài nguyên huấn luyện AI...")
     with _TF_LOCK:
-        return _run_live_pipeline_locked(symbol, n_years, n_future, report, cache_key)
+        check_cancelled()
+        return _run_live_pipeline_locked(
+            symbol,
+            n_years,
+            n_future,
+            report,
+            cache_key,
+            check_cancelled,
+            force_retrain=force_retrain,
+            use_macro=use_macro,
+        )
 
 
 def _fetch_vndirect_history_df(symbol: str, n_years: int):
@@ -795,7 +1004,6 @@ def _fetch_vndirect_history_df(symbol: str, n_years: int):
         recs = []
         for r in reversed(rows):
             dt_s = str(r.get("date") or "")[:10]
-            # VNDirect trả giá theo nghìn đồng -> nhân 1000 về VND chuẩn
             c = float(r.get("adClose") or r.get("close") or 0.0) * 1000.0
             o = float(r.get("adOpen") or r.get("open") or (c / 1000.0)) * 1000.0
             h = float(r.get("adHigh") or r.get("high") or (c / 1000.0)) * 1000.0
@@ -813,15 +1021,27 @@ def _fetch_vndirect_history_df(symbol: str, n_years: int):
         return None
 
 
-def _run_live_pipeline_locked(symbol: str, n_years: int, n_future: int, report, cache_key):
+def _run_live_pipeline_locked(
+    symbol: str,
+    n_years: int,
+    n_future: int,
+    report,
+    cache_key,
+    check_cancelled=None,
+    force_retrain: bool = False,
+    use_macro: bool = True,
+):
     import yfinance as yf
 
     now = time.time()
-    if cache_key in _LIVE_CACHE:
-        ts_saved, cached_payload = _LIVE_CACHE[cache_key]
-        if now - ts_saved < _CACHE_TTL_SEC:
-            report(100, "Lấy kết quả từ bộ nhớ đệm (cache 30 phút)")
-            return cached_payload
+    if not force_retrain:
+        with _LIVE_CACHE_LOCK:
+            if cache_key in _LIVE_CACHE:
+                ts_saved, cached_payload = _LIVE_CACHE[cache_key]
+                if now - ts_saved < _CACHE_TTL_SEC:
+                    _LIVE_CACHE.move_to_end(cache_key)
+                    report(100, "Lấy kết quả từ bộ nhớ đệm RAM (cache 30 phút)")
+                    return {**cached_payload, "fast_cache_hit": True, "inference_ms": 1.0}
 
     report(8, f"Đang tải dữ liệu {symbol} từ cổng dữ liệu thị trường...")
     raw = yf.download(symbol, period=f"{n_years}y", auto_adjust=True, progress=False)
@@ -831,271 +1051,34 @@ def _run_live_pipeline_locked(symbol: str, n_years: int, n_future: int, report, 
         df = raw[["Open", "High", "Low", "Close", "Volume"]].copy().reset_index()
         df = df.rename(columns={df.columns[0]: "Date"})
         df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None)
+        df = _adjust_unadjusted_vn_splits(df, symbol)
     else:
         df_vn = _fetch_vndirect_history_df(symbol, n_years)
         if df_vn is None or df_vn.empty:
             raise ValueError(f"Không tìm thấy dữ liệu lịch sử cho mã '{symbol}' trên Yahoo Finance và cổng sàn VN.")
-        df = df_vn
+        df = _adjust_unadjusted_vn_splits(df_vn, symbol)
 
-    close = df["Close"]
-    report(16, "Đang tính 7 chỉ báo kỹ thuật (SMA, EMA, MACD, BB, RSI)...")
-    df["SMA_20"] = close.rolling(20).mean()
-    df["EMA_50"] = close.ewm(span=50, adjust=False).mean()
-    df["EMA_12"] = close.ewm(span=12, adjust=False).mean()
-    df["EMA_26"] = close.ewm(span=26, adjust=False).mean()
-    df["MACD"] = df["EMA_12"] - df["EMA_26"]
-
-    bb_std = close.rolling(20).std(ddof=1)
-    df["BB_Upper"] = df["SMA_20"] + 2.0 * bb_std
-    df["BB_Lower"] = df["SMA_20"] - 2.0 * bb_std
-
-    delta = close.diff()
-    gain = delta.clip(lower=0.0)
-    loss = (-delta).clip(lower=0.0)
-    df["AVG_GAIN"] = gain.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
-    df["AVG_LOSS"] = loss.ewm(alpha=1.0 / 14.0, min_periods=14, adjust=False).mean()
-    rs = df["AVG_GAIN"] / (df["AVG_LOSS"] + 1e-9)
-    df["RSI_14"] = 100.0 - (100.0 / (1.0 + rs))
-
-    df["Log_Ret"] = np.log(close / close.shift(1))
-    df["SMA_Dist"] = (close - df["SMA_20"]) / (df["SMA_20"] + 1e-9)
-    df["EMA_Dist"] = (close - df["EMA_50"]) / (df["EMA_50"] + 1e-9)
-    df["MACD_Pct"] = df["MACD"] / (close + 1e-9)
-    df["BB_Pos"] = (close - df["BB_Lower"]) / (df["BB_Upper"] - df["BB_Lower"] + 1e-9)
-    df["RSI_Norm"] = (df["RSI_14"] - 50.0) / 50.0
-    df = df.dropna().reset_index(drop=True)
-
-    if len(df) < 120:
-        raise ValueError(f"Dữ liệu lịch sử của '{symbol}' quá ngắn ({len(df)} phiên < 120 phiên).")
-
-    import tensorflow as tf
-    from prophet import Prophet
-    from sklearn.metrics import mean_absolute_error, mean_squared_error
-    from sklearn.preprocessing import StandardScaler
-    from tensorflow.keras.callbacks import EarlyStopping
-    from tensorflow.keras.layers import LSTM, Dense, Dropout, Input
-    from tensorflow.keras.models import Sequential
-
-    tf.keras.backend.clear_session()
-    tf.random.set_seed(42)
-    np.random.seed(42)
-
-    time_step = 30
-    n = len(df)
-    train_size = int(n * 0.8)
-    log_close = np.log(df["Close"].values)
-    dates = df["Date"]
-
-    # 1. Rolling Log-Prophet (Zero Leakage)
-    report(24, "Đang huấn luyện Rolling Log-Prophet (tách xu hướng)...")
-    p_step = np.zeros(n)
-    m_tr = Prophet(
-        changepoint_prior_scale=0.05,
-        yearly_seasonality=True,
-        weekly_seasonality=True,
-        daily_seasonality=False,
+    payload = run_upgraded_live_forecast_locked(
+        symbol=symbol,
+        n_years=n_years,
+        n_future=n_future,
+        df_raw=df,
+        artifacts_dir=ARTIFACTS_DIR,
+        is_crypto=is_crypto_ticker(symbol),
+        fit_predict_prophet_fn=_fit_predict_prophet_safe,
+        calc_da_fn=_calc_directional_accuracy,
+        clean_float_fn=_clean_float,
+        report_fn=report,
+        check_cancelled_fn=check_cancelled,
+        force_retrain=force_retrain,
+        use_macro=use_macro,
     )
-    m_tr.fit(pd.DataFrame({"ds": dates.iloc[:train_size], "y": log_close[:train_size]}))
-    yhat_tr = m_tr.predict(pd.DataFrame({"ds": dates.iloc[:train_size]}))["yhat"].values
-    p_step[:train_size] = np.diff(yhat_tr, prepend=yhat_tr[0])
+    payload = _sanitize_obj(payload)
 
-    for b in range(train_size, n, 90):
-        end_b = min(b + 90, n)
-        m_b = Prophet(
-            changepoint_prior_scale=0.05,
-            yearly_seasonality=True,
-            weekly_seasonality=True,
-            daily_seasonality=False,
-        )
-        m_b.fit(pd.DataFrame({"ds": dates.iloc[:b], "y": log_close[:b]}))
-        yhat_b = m_b.predict(pd.DataFrame({"ds": dates.iloc[b - 1 : end_b]}))["yhat"].values
-        p_step[b:end_b] = np.diff(yhat_b)
-
-    df["Res_Ret"] = df["Log_Ret"].values - p_step
-
-    # 2. LSTM đa biến 7 đặc trưng kỹ thuật
-    report(48, "Đang huấn luyện mạng LSTM đa biến 7 đặc trưng...")
-    scaler = StandardScaler()
-    scaler.fit(df[LIVE_FEATURE_COLS].iloc[:train_size])
-    feat_sc = scaler.transform(df[LIVE_FEATURE_COLS])
-
-    n_feats = len(LIVE_FEATURE_COLS)
-    X_tr = np.array([feat_sc[i - time_step : i, :] for i in range(time_step, train_size)], dtype=np.float32)
-    y_tr = feat_sc[time_step:train_size, 0].astype(np.float32)
-    X_te = np.array([feat_sc[i - time_step : i, :] for i in range(train_size, n)], dtype=np.float32)
-
-    model = Sequential([
-        Input(shape=(time_step, n_feats)),
-        LSTM(48, return_sequences=True),
-        Dropout(0.2),
-        LSTM(24, return_sequences=False),
-        Dropout(0.2),
-        Dense(1),
-    ])
-    model.compile(optimizer="adam", loss=tf.keras.losses.Huber())
-    es = EarlyStopping(monitor="val_loss", patience=3, restore_best_weights=True)
-    model.fit(X_tr, y_tr, validation_split=0.1, epochs=18, batch_size=32, callbacks=[es], verbose=0)
-
-    res_mean = float(scaler.mean_[0])
-    res_scale = float(scaler.scale_[0])
-
-    res_te = model.predict(X_te, verbose=0).flatten() * res_scale + res_mean
-    y_prev = df["Close"].iloc[train_size - 1 : n - 1].values
-    y_true = df["Close"].iloc[train_size:n].values
-    hyb_te = y_prev * np.exp(p_step[train_size:n] + res_te)
-
-    tr_pred_res = model.predict(X_tr, verbose=0).flatten() * res_scale + res_mean
-    aleatoric_std = float(np.std(df["Res_Ret"].iloc[time_step:train_size].values - tr_pred_res))
-
-    # 3. Prophet toàn chuỗi cho tương lai (Crypto -USD dùng lịch ngày liên tục)
-    report(72, "Đang dựng xu hướng Prophet cho các phiên tương lai...")
-    m_full = Prophet(
-        changepoint_prior_scale=0.05,
-        yearly_seasonality=True,
-        weekly_seasonality=True,
-        daily_seasonality=False,
-    )
-    m_full.fit(pd.DataFrame({"ds": dates, "y": log_close}))
-    start_next = dates.iloc[-1] + pd.Timedelta(days=1)
-    is_crypto = is_crypto_ticker(symbol)
-    if is_crypto:
-        f_dates = pd.date_range(start=start_next, periods=n_future, freq="D")
-    else:
-        f_dates = pd.bdate_range(start=start_next, periods=n_future)
-
-    fc_full = m_full.predict(pd.DataFrame({"ds": pd.concat([dates, pd.Series(f_dates)], ignore_index=True)}))
-    p_step_future = np.diff(fc_full["yhat"].values[n - 1 :])
-
-    # 4. Vectorized Monte Carlo Dropout (50 kịch bản) cập nhật động 7 chỉ báo kỹ thuật
-    report(84, "Đang mô phỏng 50 kịch bản Monte Carlo Dropout...")
-    n_mc = 50
-    win_batch = np.tile(feat_sc[-time_step:, :], (n_mc, 1, 1)).astype(np.float32)
-    cur_close = np.full(n_mc, float(df["Close"].iloc[-1]), dtype=np.float64)
-    close_hist = np.tile(df["Close"].iloc[-20:].values.astype(np.float64), (n_mc, 1))
-    ema12 = np.full(n_mc, float(df["EMA_12"].iloc[-1]), dtype=np.float64)
-    ema26 = np.full(n_mc, float(df["EMA_26"].iloc[-1]), dtype=np.float64)
-    ema50 = np.full(n_mc, float(df["EMA_50"].iloc[-1]), dtype=np.float64)
-    avg_gain = np.full(n_mc, float(df["AVG_GAIN"].iloc[-1]), dtype=np.float64)
-    avg_loss = np.full(n_mc, float(df["AVG_LOSS"].iloc[-1]), dtype=np.float64)
-
-    sc_means = scaler.mean_.astype(np.float64)
-    sc_scales = scaler.scale_.astype(np.float64)
-    mc_paths = np.zeros((n_mc, n_future), dtype=np.float64)
-    rng = np.random.default_rng(42)
-
-    for step_idx in range(n_future):
-        inp = tf.convert_to_tensor(win_batch, dtype=tf.float32)
-        nxt_res_sc = model(inp, training=True).numpy().flatten()
-        nxt_res = nxt_res_sc * res_scale + res_mean
-        noise = rng.normal(0.0, aleatoric_std, size=n_mc)
-
-        nxt_res_sim = nxt_res + noise
-        nxt_log_ret = float(p_step_future[step_idx]) + nxt_res_sim
-        nxt_close = cur_close * np.exp(nxt_log_ret)
-        mc_paths[:, step_idx] = nxt_close
-
-        close_hist = np.concatenate([close_hist[:, 1:], nxt_close[:, None]], axis=1)
-        sma20 = np.mean(close_hist, axis=1)
-        bb_std_step = np.std(close_hist, axis=1, ddof=1)
-
-        ema12 = (2.0 / 13.0) * nxt_close + (11.0 / 13.0) * ema12
-        ema26 = (2.0 / 27.0) * nxt_close + (25.0 / 27.0) * ema26
-        ema50 = (2.0 / 51.0) * nxt_close + (49.0 / 51.0) * ema50
-
-        diff_c = nxt_close - cur_close
-        g = np.maximum(diff_c, 0.0)
-        l = np.maximum(-diff_c, 0.0)
-        avg_gain = (1.0 / 14.0) * g + (13.0 / 14.0) * avg_gain
-        avg_loss = (1.0 / 14.0) * l + (13.0 / 14.0) * avg_loss
-        rsi14 = 100.0 - (100.0 / (1.0 + avg_gain / (avg_loss + 1e-9)))
-
-        sma_dist = (nxt_close - sma20) / (sma20 + 1e-9)
-        ema_dist = (nxt_close - ema50) / (ema50 + 1e-9)
-        macd_pct = (ema12 - ema26) / (nxt_close + 1e-9)
-        bb_pos = (nxt_close - (sma20 - 2.0 * bb_std_step)) / (4.0 * bb_std_step + 1e-9)
-        rsi_norm = (rsi14 - 50.0) / 50.0
-
-        nxt_raw = np.column_stack([
-            nxt_res_sim,
-            nxt_log_ret,
-            sma_dist,
-            ema_dist,
-            macd_pct,
-            bb_pos,
-            rsi_norm,
-        ])
-        nxt_sc = ((nxt_raw - sc_means) / sc_scales).astype(np.float32)
-        win_batch = np.concatenate([win_batch[:, 1:, :], nxt_sc[:, None, :]], axis=1)
-        cur_close = nxt_close
-
-    tf.keras.backend.clear_session()
-
-    f_mean = np.mean(mc_paths, axis=0)
-    f_low = np.percentile(mc_paths, 2.5, axis=0)
-    f_high = np.percentile(mc_paths, 97.5, axis=0)
-
-    metrics = {
-        "RMSE": _clean_float(np.sqrt(mean_squared_error(y_true, hyb_te))),
-        "MAE": _clean_float(mean_absolute_error(y_true, hyb_te)),
-        "MAPE": _clean_float(np.mean(np.abs((y_true - hyb_te) / (np.abs(y_true) + 1e-9))) * 100),
-        "DA": _clean_float(np.mean(np.sign(y_true - y_prev) == np.sign(hyb_te - y_prev)) * 100),
-    }
-
-    recent_df = df.tail(180).reset_index(drop=True)
-    ohlcv_recent = [
-        {
-            "date": r["Date"].strftime("%Y-%m-%d"),
-            "open": _clean_float(r["Open"]),
-            "high": _clean_float(r["High"]),
-            "low": _clean_float(r["Low"]),
-            "close": _clean_float(r["Close"]),
-            "volume": _clean_float(r["Volume"]),
-            "sma20": _clean_float(r["SMA_20"]),
-            "ema50": _clean_float(r["EMA_50"]),
-            "bb_upper": _clean_float(r["BB_Upper"]),
-            "bb_lower": _clean_float(r["BB_Lower"]),
-            "rsi14": _clean_float(r["RSI_14"]),
-            "macd": _clean_float(r["MACD"]),
-        }
-        for _, r in recent_df.iterrows()
-    ]
-
-    forecast_points = [
-        {
-            "date": d.strftime("%Y-%m-%d"),
-            "display_date": d.strftime("%d/%m/%Y"),
-            "mean": _clean_float(m),
-            "ci_lower": _clean_float(lo),
-            "ci_upper": _clean_float(hi),
-        }
-        for d, m, lo, hi in zip(f_dates, f_mean, f_low, f_high)
-    ]
-
-    trend_tail = fc_full[["ds", "trend"]].tail(320)
-    prophet_trend = [
-        {
-            "date": pd.to_datetime(r["ds"]).strftime("%Y-%m-%d"),
-            "trend": _clean_float(np.exp(r["trend"])),
-        }
-        for _, r in trend_tail.iterrows()
-    ]
-
-    payload = {
-        "ticker": symbol,
-        "years": n_years,
-        "horizon": n_future,
-        "is_crypto": is_crypto,
-        "last_close": _clean_float(df["Close"].iloc[-1]),
-        "last_date": df["Date"].iloc[-1].strftime("%d/%m/%Y"),
-        "metrics": metrics,
-        "ohlcv": ohlcv_recent,
-        "forecast": forecast_points,
-        "prophet_trend": prophet_trend,
-    }
-
-    _LIVE_CACHE[cache_key] = (now, payload)
-    if len(_LIVE_CACHE) > _CACHE_MAX_ITEMS:
-        _LIVE_CACHE.popitem(last=False)
+    with _LIVE_CACHE_LOCK:
+        _LIVE_CACHE[cache_key] = (time.time(), payload)
+        while len(_LIVE_CACHE) > _CACHE_MAX_ITEMS:
+            _LIVE_CACHE.popitem(last=False)
     return payload
 
 
@@ -1105,19 +1088,23 @@ async def live_forecast_endpoint(request: Request):
     except Exception:
         return JSONResponse({"error": "JSON đầu vào không hợp lệ."}, status_code=400)
 
-    ticker = str(body.get("ticker", "VNM.VN")).strip().upper()
-    years = int(body.get("years", 5))
-    horizon = int(body.get("horizon", 14))
-
+    ticker, years, horizon, force_retrain, use_macro = _parse_live_params(body)
     if not ticker:
         return JSONResponse({"error": "Vui lòng nhập mã tài sản."}, status_code=400)
-    years = max(1, min(10, years))
-    horizon = max(5, min(30, horizon))
 
     tok = _extract_bearer(request)
     try:
         user = await asyncio.to_thread(db_mod.get_user_by_token, tok) if tok else None
-        result = await asyncio.to_thread(_run_live_pipeline_sync, ticker, years, horizon)
+        result = await asyncio.to_thread(
+            _run_live_pipeline_sync,
+            ticker,
+            years,
+            horizon,
+            None,
+            None,
+            force_retrain,
+            use_macro,
+        )
         await asyncio.to_thread(db_mod.save_forecast_history, user["id"] if user else None, result)
         return JSONResponse(result)
     except ValueError as ve:
@@ -1130,7 +1117,9 @@ def _parse_live_params(body: dict):
     ticker = str(body.get("ticker", "VNM.VN")).strip().upper()
     years = max(1, min(10, int(body.get("years", 5))))
     horizon = max(5, min(30, int(body.get("horizon", 14))))
-    return ticker, years, horizon
+    force_retrain = bool(body.get("force_retrain", False))
+    use_macro = bool(body.get("use_macro", True))
+    return ticker, years, horizon, force_retrain, use_macro
 
 
 def _cleanup_jobs():
@@ -1141,39 +1130,69 @@ def _cleanup_jobs():
             _JOBS.pop(k, None)
 
 
-def _job_worker(job_id: str, ticker: str, years: int, horizon: int, user_id: int | None = None):
+def _job_worker(
+    job_id: str,
+    ticker: str,
+    years: int,
+    horizon: int,
+    user_id: int | None = None,
+    cancel_event: threading.Event | None = None,
+    force_retrain: bool = False,
+    use_macro: bool = True,
+):
     def progress(pct, stage):
         with _JOBS_LOCK:
             job = _JOBS.get(job_id)
-            if job:
+            if job and job.get("status") == "running":
                 job["progress"] = int(pct)
                 job["stage"] = stage
 
     try:
-        result = _run_live_pipeline_sync(ticker, years, horizon, progress)
+        result = _run_live_pipeline_sync(
+            ticker,
+            years,
+            horizon,
+            progress,
+            cancel_event=cancel_event,
+            force_retrain=force_retrain,
+            use_macro=use_macro,
+        )
+        if cancel_event is not None and cancel_event.is_set():
+            raise _JobCancelledError("Tác vụ dự báo đã được dừng theo yêu cầu.")
         try:
             db_mod.save_forecast_history(user_id, result)
         except Exception:
             pass
         with _JOBS_LOCK:
-            _JOBS[job_id].update({
-                "status": "done",
-                "progress": 100,
-                "stage": "Hoàn tất dự báo & đã lưu lên Azure SQL",
-                "result": result,
-            })
+            if job_id in _JOBS and _JOBS[job_id].get("status") != "cancelled":
+                _JOBS[job_id].update({
+                    "status": "done",
+                    "progress": 100,
+                    "stage": (
+                        "Suy luận tức thì từ trọng số đã lưu (<1s) & đồng bộ Azure SQL"
+                        if result.get("fast_cache_hit")
+                        else "Hoàn tất dự báo & đã lưu lên Azure SQL"
+                    ),
+                    "result": result,
+                })
+    except _JobCancelledError as ce:
+        with _JOBS_LOCK:
+            if job_id in _JOBS:
+                _JOBS[job_id].update({"status": "cancelled", "stage": str(ce), "error": str(ce)})
     except ValueError as ve:
         with _JOBS_LOCK:
-            _JOBS[job_id].update({"status": "error", "error": str(ve)})
+            if job_id in _JOBS and _JOBS[job_id].get("status") != "cancelled":
+                _JOBS[job_id].update({"status": "error", "error": str(ve)})
     except Exception as exc:
         with _JOBS_LOCK:
-            _JOBS[job_id].update({"status": "error", "error": f"Lỗi khi dự báo trực tuyến: {exc}"})
+            if job_id in _JOBS and _JOBS[job_id].get("status") != "cancelled":
+                _JOBS[job_id].update({"status": "error", "error": f"Lỗi khi dự báo trực tuyến: {exc}"})
 
 
 async def start_live_job(request: Request):
     try:
         body = await request.json()
-        ticker, years, horizon = _parse_live_params(body)
+        ticker, years, horizon, force_retrain, use_macro = _parse_live_params(body)
     except Exception:
         return JSONResponse({"error": "JSON đầu vào không hợp lệ."}, status_code=400)
     if not ticker:
@@ -1181,6 +1200,7 @@ async def start_live_job(request: Request):
 
     _cleanup_jobs()
     job_id = uuid.uuid4().hex[:12]
+    cancel_ev = threading.Event()
     with _JOBS_LOCK:
         _JOBS[job_id] = {
             "id": job_id,
@@ -1191,18 +1211,23 @@ async def start_live_job(request: Request):
             "created": time.time(),
             "result": None,
             "error": None,
+            "cancel_event": cancel_ev,
         }
     tok = _extract_bearer(request)
     user = await asyncio.to_thread(db_mod.get_user_by_token, tok) if tok else None
     uid = user["id"] if user else None
     threading.Thread(
-        target=_job_worker, args=(job_id, ticker, years, horizon, uid), daemon=True
+        target=_job_worker,
+        args=(job_id, ticker, years, horizon, uid, cancel_ev, force_retrain, use_macro),
+        daemon=True,
     ).start()
     return JSONResponse({"job_id": job_id})
 
 
 async def get_live_job(request: Request):
     job_id = request.path_params["job_id"]
+    if request.method == "DELETE":
+        return await cancel_live_job(request)
     with _JOBS_LOCK:
         job = _JOBS.get(job_id)
         if not job:
@@ -1218,6 +1243,21 @@ async def get_live_job(request: Request):
             "result": job["result"] if job["status"] == "done" else None,
         }
     return JSONResponse(data)
+
+
+async def cancel_live_job(request: Request):
+    job_id = request.path_params["job_id"]
+    with _JOBS_LOCK:
+        job = _JOBS.get(job_id)
+        if not job:
+            return JSONResponse({"error": "Không tìm thấy tác vụ."}, status_code=404)
+        ev = job.get("cancel_event")
+        if isinstance(ev, threading.Event):
+            ev.set()
+        if job["status"] == "running":
+            job["status"] = "cancelled"
+            job["stage"] = "Đã dừng theo yêu cầu người dùng."
+    return JSONResponse({"ok": True, "job_id": job_id, "status": "cancelled"})
 
 
 def _extract_copilot_summary_context(context_raw: str) -> dict:
@@ -1241,7 +1281,8 @@ _FINANCE_ONLY_REFUSAL = (
 
 _FINANCE_KEYWORDS = (
     # Chứng khoán & Giao dịch
-    "chứng khoán", "cổ phiếu", "cổ tức", "thị trường", "vn-index", "vnindex", "vn30", "hnx", "upcom", "hose",
+    "chứng khoán", "cổ phiếu", "cổ tức", "cổ phần", "cổ đông", "chia tách", "room ngoại",
+    "thị trường", "vn-index", "vnindex", "vn30", "hnx", "upcom", "hose",
     "phái sinh", "vn30f", "hợp đồng tương lai", "basis", "margin", "ký quỹ", "khớp lệnh", "thanh khoản",
     "vốn hóa", "khối ngoại", "tự doanh", "niêm yết", "ipo", "esop", "trái phiếu", "chứng chỉ quỹ", "etf",
     "bảng giá", "chỉ số", "nhóm ngành", "dòng tiền", "bắt đáy", "chốt lời", "cắt lỗ", "lướt sóng", "tích sản",
@@ -1249,15 +1290,16 @@ _FINANCE_KEYWORDS = (
     "tăng mạnh", "giảm mạnh", "dẫn dắt", "cổ phiếu này", "mã này", "mã đang xem", "nên mua", "nên bán", "nắm giữ",
     # Tài chính, Ngân hàng & Kinh tế vĩ mô
     "tài chính", "kinh tế", "vĩ mô", "lãi suất", "lạm phát", "cpi", "gdp", "pmi", "fdi", "tỷ giá", "ngoại hối",
-    "forex", "ngân hàng", "tín dụng", "nợ xấu", "tiết kiệm", "tiền gửi", "cho vay", "bảo hiểm", "thuế",
+    "forex", "ngân hàng", "tín dụng", "nợ xấu", "casa", "nim", "vốn lưu động", "tài sản", "lợi tức",
+    "kết quả kinh doanh", "báo cáo thường niên", "tiết kiệm", "tiền gửi", "cho vay", "bảo hiểm", "thuế",
     "báo cáo tài chính", "bctc", "doanh thu", "lợi nhuận", "ebitda", "eps", "p/e", "p/b", "roe", "roa",
     "định giá", "dcf", "fed", "fomc", "nhnn", "sbv", "suy thoái", "tăng trưởng", "xuất khẩu", "nhập khẩu",
     "thu nhập", "chi tiêu", "ngân sách", "quỹ",
     # Hàng hóa, Tiền số & Ngoại tệ
-    "vàng", "giá vàng", "gc=f", "xau", "dầu thô", "giá dầu", "brent", "wti", "cl=f", "ng=f", "khí tự nhiên",
-    "hàng hóa", "cà phê", "bạc", "bitcoin", "btc", "ethereum", "eth", "crypto", "usdt", "solana", "tiền số",
-    "tiền điện tử", "tài sản số", "altcoin", "coin", "usd", "eur", "jpy", "cny", "dxy", "eurusd", "vnd=x",
-    "tin nóng chứng khoán", "tin chứng khoán", "tin tài chính", "tin thị trường", "sự kiện",
+    "vàng", "giá vàng", "gc=f", "xau", "dầu thô", "giá dầu", "brent", "wti", "cl=f", "ng=f", "kc=f", "si=f",
+    "khí tự nhiên", "hàng hóa", "cà phê", "bạc", "comex", "cbot", "bitcoin", "btc", "ethereum", "eth", "crypto",
+    "usdt", "solana", "tiền số", "tiền điện tử", "tài sản số", "altcoin", "coin", "usd", "eur", "jpy", "cny",
+    "dxy", "eurusd", "vnd=x", "tin nóng chứng khoán", "tin chứng khoán", "tin tài chính", "tin thị trường", "sự kiện",
     # Phân tích kỹ thuật & Định lượng FinQuant
     "kỹ thuật", "rsi", "macd", "sma", "ema", "bollinger", "fibonacci", "ichimoku", "ohlcv", "kháng cự",
     "hỗ trợ", "xu hướng", "mô hình", "prophet", "lstm", "hybrid", "backtest", "optuna", "monte carlo",
@@ -1265,11 +1307,25 @@ _FINANCE_KEYWORDS = (
     "alpha", "beta", "markowitz", "giá", "phân tích", "rủi ro", "lợi suất", "quản trị rủi ro",
     # Thuật ngữ tiếng Anh tài chính
     "stock", "finance", "financial", "market", "invest", "investment", "trading", "portfolio", "valuation",
-    "earnings", "macro", "inflation", "interest rate", "exchange rate", "equity", "bond",
+    "earnings", "macro", "inflation", "interest rate", "exchange rate", "equity", "bond", "dividend",
 )
 
+# Từ viết tắt ASCII ngắn bắt buộc khớp ranh giới từ (\b...\b) để tránh dính chuỗi con ("method" -> "eth", "broad" -> "roa")
+_WORD_BOUNDARY_KEYWORDS = {
+    "ipo", "etf", "cpi", "gdp", "pmi", "fdi", "nim", "eps", "roe", "roa", "dcf", "fed", "sbv",
+    "xau", "wti", "btc", "eth", "coin", "usd", "eur", "jpy", "cny", "dxy", "rsi", "sma", "ema", "mae",
+}
+
+# Từ đời sống / đa nghĩa: chỉ được tính là tài chính khi KHÔNG dính _NON_FINANCE_HINTS và có ngữ cảnh thị trường/tài chính
+_WEAK_CONTEXT_KEYWORDS = {
+    "giá", "phân tích", "tăng mạnh", "giảm mạnh", "sự kiện", "cà phê", "bạc", "vàng",
+    "thuế", "quỹ", "thu nhập", "chi tiêu", "ngân sách", "bảo hiểm", "tài sản",
+    "kỹ thuật", "hỗ trợ", "kháng cự", "xu hướng", "mô hình", "biến động", "dự báo", "tín hiệu", "rủi ro",
+}
+
 _NON_FINANCE_HINTS = (
-    "thời tiết", "dự báo thời tiết", "nấu ăn", "món ăn", "công thức nấu", "bóng đá", "world cup",
+    "thời tiết", "dự báo thời tiết", "nấu ăn", "món ăn", "công thức nấu", "pha cà phê", "quán cà phê", "uống cà phê",
+    "trang sức bạc", "nhẫn bạc", "bóng đá", "world cup",
     "ca sĩ", "bài hát", "bộ phim", "làm thơ", "viết thơ", "kể chuyện", "truyện cười", "trò chơi",
     "tựa game", "chơi game", "liên quân", "minecraft", "valorant", "du lịch", "khách sạn",
     "bác sĩ", "uống thuốc", "chữa bệnh", "triệu chứng", "phương trình", "đạo hàm", "tích phân",
@@ -1284,8 +1340,14 @@ _AMBIGUOUS_TICKER_CODES = {"GAS", "CEO", "DIG", "POW", "OIL", "LAS", "FOX", "REE
 def _get_known_ticker_sets() -> tuple[set[str], set[str]]:
     """Trả về (tất cả mã VN_MARKET_UNIVERSE, các mã dễ trùng từ thông thường)."""
     all_codes = {str(x[1]).upper() for x in VN_MARKET_UNIVERSE}
-    all_codes.update({"GC=F", "CL=F", "NG=F", "BZ=F", "SI=F", "HG=F", "EURUSD=X", "VND=X", "BTC-USD", "ETH-USD"})
+    all_codes.update({"GC=F", "CL=F", "NG=F", "BZ=F", "SI=F", "HG=F", "KC=F", "EURUSD=X", "VND=X", "BTC-USD", "ETH-USD"})
     return all_codes, _AMBIGUOUS_TICKER_CODES
+
+
+def _kw_in_text(kw: str, text_lower: str, _re_mod) -> bool:
+    if kw in _WORD_BOUNDARY_KEYWORDS:
+        return bool(_re_mod.search(rf"(?<![a-z0-9]){_re_mod.escape(kw)}(?![a-z0-9])", text_lower))
+    return kw in text_lower
 
 
 def _is_finance_question(question: str, raw_context: str = "", history: list | None = None) -> tuple[bool, bool]:
@@ -1308,11 +1370,21 @@ def _is_finance_question(question: str, raw_context: str = "", history: list | N
 
     has_non_fin = any(nf in ql for nf in _NON_FINANCE_HINTS)
 
-    # Từ khóa "giá" hay "phân tích" đơn lẻ cần tránh ăn nhầm "giá rau", "phân tích thơ"...
-    strong_fin_kw = [k for k in _FINANCE_KEYWORDS if k not in ("giá", "phân tích", "tăng mạnh", "giảm mạnh", "sự kiện")]
-    if any(k in ql for k in strong_fin_kw):
-        return True, False
+    # 1. Từ khóa tài chính đặc thù (không đa nghĩa với đời sống)
+    strong_fin_kw = [k for k in _FINANCE_KEYWORDS if k not in _WEAK_CONTEXT_KEYWORDS]
+    if any(_kw_in_text(k, ql, _re_scope) for k in strong_fin_kw):
+        # Nếu câu chứa rõ gợi ý phi tài chính (vd "nấu ăn", "thời tiết") thì chỉ cho phép khi có thuật ngữ chứng khoán/thị trường đặc hiệu
+        if not has_non_fin or any(
+            m in ql
+            for m in ("chứng khoán", "cổ phiếu", "vn-index", "vnindex", "vn30", "gc=f", "btc", "forex", "tỷ giá", "lãi suất")
+        ):
+            return True, False
 
+    # 2. Nếu có gợi ý phi tài chính rõ ràng -> từ chối trước khi xét từ khóa yếu / mã cổ phiếu trùng tên
+    if has_non_fin:
+        return False, False
+
+    # 3. Nhận diện mã tài sản thực tế
     all_codes, ambig = _get_known_ticker_sets()
     raw_tokens = _re_scope.findall(r"\b[A-Za-z0-9]{2,6}(?:\.VN|=F|=X|-USD)?\b", q)
     for tok in raw_tokens:
@@ -1320,17 +1392,22 @@ def _is_finance_question(question: str, raw_context: str = "", history: list | N
         clean = up.replace(".VN", "")
         if clean in all_codes:
             if clean in ambig:
-                # Mã dễ trùng từ tiếng Việt/Anh chỉ nhận diện khi viết HOA rõ ràng kèm ngữ cảnh thị trường/phân tích
-                if tok == up and not has_non_fin and any(w in ql for w in ("cổ phiếu", "mã ", "chứng khoán", "giá ", "phân tích", "mua", "bán", "tỷ giá", "usd")):
+                if tok == up and any(w in ql for w in ("cổ phiếu", "mã ", "chứng khoán", "giá ", "phân tích", "mua", "bán", "tỷ giá", "usd")):
                     return True, False
-            elif not has_non_fin:
+            else:
                 return True, False
 
-    # Nếu có từ "phân tích" / "giá" nhưng kèm dấu hiệu ngoài tài chính -> chặn
-    if has_non_fin:
-        return False, False
+    # 4. Từ khóa đời sống/đa nghĩa ("cà phê", "bạc", "vàng", "thuế", "quỹ", "tài sản", ...) cần đi kèm ngữ cảnh giá/thị trường/kinh tế
+    market_context_hints = (
+        "giá ", "thị trường", "hợp đồng", "sàn ", "ice", "comex", "cbot", "xuất khẩu", "nhập khẩu",
+        "tài chính", "đầu tư", "doanh nghiệp", "ngân hàng", "lợi suất", "tăng", "giảm", "dự báo", "xu hướng",
+        "thu nhập cá nhân", "thuế tndn", "thuế tncn", "quỹ mở", "quỹ đầu tư", "tài sản ròng", "quản lý quỹ",
+    )
+    if any(wk in ql for wk in ("cà phê", "bạc", "vàng", "thuế", "quỹ", "thu nhập", "chi tiêu", "ngân sách", "bảo hiểm", "tài sản")):
+        if any(mc in ql for mc in market_context_hints):
+            return True, False
 
-    # Câu hỏi ngắn nối tiếp trong cuộc hội thoại tài chính sẵn có
+    # 5. Câu hỏi ngắn nối tiếp trong cuộc hội thoại tài chính sẵn có
     if history and isinstance(history, list) and len(history) > 0 and len(words) <= 12:
         prev_has_fin = any(
             _is_finance_question(str(m.get("content", "")), raw_context, None)[0]
@@ -1861,6 +1938,7 @@ def _extract_ticker_df(raw_df, symbol: str, all_symbols: list):
             return None
         sub = sub.dropna(subset=["Close"]).reset_index()
         sub = sub.rename(columns={sub.columns[0]: "Date"})
+        sub = _adjust_unadjusted_vn_splits(sub, symbol)
         return sub if len(sub) >= 2 else None
     except Exception:
         return None
@@ -3698,9 +3776,14 @@ async def community_comment_endpoint(request: Request):
 async def community_like_endpoint(request: Request):
     post_id = int(request.path_params["post_id"])
     tok = _extract_bearer(request)
-    user = await asyncio.to_thread(db_mod.get_user_by_token, tok)
-    res = await asyncio.to_thread(db_mod.toggle_like, post_id, user)
-    return JSONResponse(res)
+    user = await asyncio.to_thread(db_mod.get_user_by_token, tok) if tok else None
+    if not user:
+        return JSONResponse({"error": "Vui lòng đăng nhập để thả tim bài viết."}, status_code=401)
+    try:
+        res = await asyncio.to_thread(db_mod.toggle_like, post_id, user)
+        return JSONResponse(res)
+    except ValueError as ve:
+        return JSONResponse({"error": str(ve)}, status_code=400)
 
 
 async def community_bookmark_endpoint(request: Request):
@@ -3723,7 +3806,11 @@ async def watchlist_toggle_endpoint(request: Request):
     return JSONResponse({"watchlist": wl})
 
 
-def _get_realized_prices_map(ticker: str) -> dict[str, float]:
+_REALIZED_YF_CACHE: dict[str, tuple[float, dict[str, float]]] = {}
+_REALIZED_YF_LOCK = threading.Lock()
+
+
+def _get_realized_prices_map(ticker: str, needed_dates: list[str] | None = None) -> dict[str, float]:
     tk = ticker.strip().upper()
     artifact_map = {
         "VCB.VN": "VCB_VN",
@@ -3736,7 +3823,7 @@ def _get_realized_prices_map(ticker: str) -> dict[str, float]:
         p_csv = os.path.join(ARTIFACTS_DIR, artifact_map[tk], "full_ohlcv_features.csv")
         if os.path.exists(p_csv):
             try:
-                df = pd.read_csv(p_csv, usecols=["Date", "Close"]).dropna().tail(180)
+                df = pd.read_csv(p_csv, usecols=["Date", "Close"]).dropna().tail(240)
                 for _, r in df.iterrows():
                     out[str(r["Date"])[:10]] = float(r["Close"])
             except Exception:
@@ -3746,6 +3833,39 @@ def _get_realized_prices_map(ticker: str) -> dict[str, float]:
         if s["ticker"].upper() == tk or s["code"].upper() == tk:
             for c in s.get("candles") or []:
                 out[str(c["date"])[:10]] = float(c["close"])
+    for ic in mkt.get("index_cards", []):
+        if str(ic.get("id", "")).upper() == tk:
+            for h in ic.get("history") or []:
+                if h.get("date") and h.get("close"):
+                    out[str(h["date"])[:10]] = float(h["close"])
+
+    # Nếu còn ngày dự báo trong quá khứ (<= hôm nay) chưa có giá khớp (vd BTC-USD, AAPL, GC=F mới nhất), bổ sung từ bộ đệm Yahoo Finance 5 phút
+    today_iso = time.strftime("%Y-%m-%d")
+    missing_past = any((d <= today_iso and d not in out) for d in (needed_dates or []))
+    if missing_past or not out:
+        now = time.time()
+        yf_map: dict[str, float] | None = None
+        with _REALIZED_YF_LOCK:
+            hit = _REALIZED_YF_CACHE.get(tk)
+            if hit and (now - hit[0] < 300.0):
+                yf_map = hit[1]
+        if yf_map is None:
+            yf_map = {}
+            try:
+                import yfinance as yf
+
+                df_y = yf.Ticker(tk).history(period="3mo", auto_adjust=True)
+                if df_y is not None and not df_y.empty:
+                    df_y = df_y.dropna(subset=["Close"]).reset_index()
+                    df_y = df_y.rename(columns={df_y.columns[0]: "Date"})
+                    df_y = _adjust_unadjusted_vn_splits(df_y, tk)
+                    for _, r in df_y.iterrows():
+                        yf_map[pd.to_datetime(r["Date"]).strftime("%Y-%m-%d")] = float(r["Close"])
+            except Exception:
+                pass
+            with _REALIZED_YF_LOCK:
+                _REALIZED_YF_CACHE[tk] = (now, yf_map)
+        out.update(yf_map)
     return out
 
 
@@ -3759,13 +3879,30 @@ def _enrich_forecast_history_sync(ticker_filter: str | None = None):
         latest_px_map[s["code"].upper()] = float(s["price"])
     for m in mkt.get("macro_cross", []):
         latest_px_map[m["ticker"].upper()] = float(m["price"])
+    for ic in mkt.get("index_cards", []):
+        if ic.get("id") and ic.get("level"):
+            latest_px_map[str(ic["id"]).upper()] = float(ic["level"])
+    for cm in mkt.get("commodities", []):
+        if cm.get("ticker") and cm.get("price"):
+            latest_px_map[str(cm["ticker"]).upper()] = float(cm["price"])
+    for cr in mkt.get("crypto_assets", []):
+        if cr.get("price"):
+            if cr.get("symbol"):
+                latest_px_map[str(cr["symbol"]).upper()] = float(cr["price"])
+                latest_px_map[f"{str(cr['symbol']).upper()}-USD"] = float(cr["price"])
+            if cr.get("forecast_ticker"):
+                latest_px_map[str(cr["forecast_ticker"]).upper()] = float(cr["price"])
 
     enriched = []
     for item in rows:
         tk = item["ticker"].upper()
+        f_dates = [str(pt.get("date", ""))[:10] for pt in item.get("forecast", []) if pt.get("date")]
         if tk not in cache_maps:
-            cache_maps[tk] = _get_realized_prices_map(tk)
+            cache_maps[tk] = _get_realized_prices_map(tk, needed_dates=f_dates)
         rmap = cache_maps[tk]
+        if tk not in latest_px_map and rmap:
+            latest_dt = max(rmap.keys())
+            latest_px_map[tk] = float(rmap[latest_dt])
         overlay = []
         ape_list = []
         for pt in item.get("forecast", []):
@@ -3799,59 +3936,135 @@ async def forecast_history_endpoint(request: Request):
     return JSONResponse(_sanitize_obj({"items": data, "db": db_info}))
 
 
-def _evaluate_alerts_sync(user_id: int | None):
-    raw_alerts = db_mod.list_price_alerts(user_id)
+def _compute_rsi14_from_closes(closes: list[float] | np.ndarray) -> float | None:
+    arr = np.asarray([float(x) for x in closes if x is not None and float(x) > 0], dtype=float)
+    if len(arr) < 6:
+        return None
+    s = pd.Series(arr)
+    delta = s.diff().dropna()
+    if delta.empty:
+        return None
+    period = min(14, len(delta))
+    gain = delta.clip(lower=0.0).ewm(alpha=1.0 / period, min_periods=min(5, period), adjust=False).mean()
+    loss = (-delta.clip(upper=0.0)).ewm(alpha=1.0 / period, min_periods=min(5, period), adjust=False).mean()
+    g_last = float(gain.iloc[-1])
+    l_last = float(loss.iloc[-1])
+    if l_last <= 1e-12:
+        return 100.0 if g_last > 0 else 50.0
+    rs = g_last / l_last
+    return round(100.0 - (100.0 / (1.0 + rs)), 1)
+
+
+def _build_alert_lookup_sync() -> dict[str, dict]:
     mkt = _build_market_overview_sync(False)
     lookup: dict[str, dict] = {}
     for s in mkt.get("stocks", []):
+        c_hist = [float(c["close"]) for c in (s.get("candles") or []) if c.get("close")] or [
+            float(x) for x in (s.get("spark") or []) if x
+        ]
+        rsi_val = _compute_rsi14_from_closes(c_hist)
+        if rsi_val is None and s.get("rsi14") is not None:
+            rsi_val = float(s["rsi14"])
         info = {
             "price": float(s["price"]),
-            "rsi14": float(s.get("rsi14") or 50.0),
+            "rsi14": rsi_val,
             "change_pct": float(s["change_pct"]),
             "name": s["name"],
         }
         lookup[s["ticker"].upper()] = info
         lookup[s["code"].upper()] = info
+    for ic in mkt.get("index_cards", []):
+        ic_id = str(ic.get("id") or "").upper()
+        if not ic_id or not ic.get("level"):
+            continue
+        ic_closes = [float(h["close"]) for h in (ic.get("history") or []) if h.get("close")]
+        lookup[ic_id] = {
+            "price": float(ic["level"]),
+            "rsi14": _compute_rsi14_from_closes(ic_closes),
+            "change_pct": float(ic.get("change_pct") or 0.0),
+            "name": ic.get("title") or ic_id,
+        }
+    for cm in mkt.get("commodities", []):
+        cm_tk = str(cm.get("ticker") or "").upper()
+        if cm_tk and cm.get("price"):
+            cm_rsi = _compute_rsi14_from_closes(cm.get("spark") or [])
+            lookup.setdefault(
+                cm_tk,
+                {
+                    "price": float(cm["price"]),
+                    "rsi14": cm_rsi,
+                    "change_pct": float(cm.get("change_pct") or 0.0),
+                    "name": cm.get("name") or cm_tk,
+                },
+            )
+    for cr in mkt.get("crypto_assets", []):
+        if not cr.get("price"):
+            continue
+        cr_rsi = _compute_rsi14_from_closes(cr.get("spark") or [])
+        cr_info = {
+            "price": float(cr["price"]),
+            "rsi14": cr_rsi,
+            "change_pct": float(cr.get("change_24h") or 0.0),
+            "name": cr.get("name") or cr.get("symbol") or "Crypto",
+        }
+        if cr.get("symbol"):
+            sym_u = str(cr["symbol"]).upper()
+            lookup.setdefault(sym_u, cr_info)
+            lookup.setdefault(f"{sym_u}-USD", cr_info)
+        if cr.get("forecast_ticker"):
+            lookup.setdefault(str(cr["forecast_ticker"]).upper(), cr_info)
     for m in mkt.get("macro_cross", []):
-        lookup[m["ticker"].upper()] = {
+        m_tk = str(m.get("ticker") or "").upper()
+        if not m_tk:
+            continue
+        prev_info = lookup.get(m_tk)
+        m_rsi = prev_info["rsi14"] if prev_info else None
+        if m_rsi is None and m_tk == "EURUSD=X":
+            sub_fx = _series_from_artifact("EURUSD_X")
+            if sub_fx is not None:
+                m_rsi = _compute_rsi14_from_closes(sub_fx["Close"].tolist())
+        lookup[m_tk] = {
             "price": float(m["price"]),
-            "rsi14": 52.0,
+            "rsi14": m_rsi,
             "change_pct": float(m["change_pct"]),
             "name": m["name"],
         }
+    return lookup
+
+
+def _evaluate_alerts_sync(user_id: int | None):
+    raw_alerts = db_mod.list_price_alerts(user_id)
+    lookup = _build_alert_lookup_sync()
+
+    # Kích hoạt kiểm tra & gửi thông báo Gmail nền (cooldown 6 giờ) cho các cảnh báo cá nhân vừa chạm ngưỡng
+    if user_id is not None:
+        try:
+            dispatch_triggered_user_alerts(db_mod, lookup, async_email=True)
+        except Exception:
+            pass
 
     evaluated = []
     triggered_count = 0
     for a in raw_alerts:
         tk = a["ticker"].upper()
-        cur_info = lookup.get(tk, {"price": 0.0, "rsi14": 50.0, "change_pct": 0.0, "name": tk})
+        is_active = bool(a.get("is_active", True))
+        cur_info = lookup.get(tk)
         ctype = a["condition_type"]
         thr = float(a["threshold"])
-        if ctype == "price_above":
-            cur_val = cur_info["price"]
-            trig = cur_val >= thr and cur_val > 0
-        elif ctype == "price_below":
-            cur_val = cur_info["price"]
-            trig = 0 < cur_val <= thr
-        elif ctype == "rsi_below":
-            cur_val = cur_info["rsi14"]
-            trig = cur_val <= thr
-        elif ctype == "rsi_above":
-            cur_val = cur_info["rsi14"]
-            trig = cur_val >= thr
-        else:  # change_pct_above
-            cur_val = cur_info["change_pct"]
-            trig = cur_val >= thr
-
+        trig, cur_val = check_alert_condition(ctype, thr, cur_info, is_active=is_active)
         if trig:
             triggered_count += 1
         evaluated.append({
             **a,
-            "asset_name": cur_info["name"],
+            "asset_name": (cur_info or {}).get("name", tk),
             "current_value": round(cur_val, 4 if 0 < abs(cur_val) < 10 and "price" in ctype else 2),
             "triggered": bool(trig),
         })
-    return {"alerts": evaluated, "triggered_count": triggered_count}
+    return {
+        "alerts": evaluated,
+        "triggered_count": triggered_count,
+        "smtp_configured": bool(db_mod.get_smtp_status().get("configured")),
+    }
 
 
 async def alerts_endpoint(request: Request):
@@ -3861,6 +4074,8 @@ async def alerts_endpoint(request: Request):
     if request.method == "GET":
         res = await asyncio.to_thread(_evaluate_alerts_sync, uid)
         return JSONResponse(_sanitize_obj(res))
+    if not user:
+        return JSONResponse({"error": "Vui lòng đăng nhập để tạo cảnh báo giá cá nhân."}, status_code=401)
     try:
         body = await request.json()
         await asyncio.to_thread(
@@ -3883,152 +4098,43 @@ async def alert_delete_endpoint(request: Request):
     aid = int(request.path_params["alert_id"])
     tok = _extract_bearer(request)
     user = await asyncio.to_thread(db_mod.get_user_by_token, tok) if tok else None
-    uid = user["id"] if user else None
-    await asyncio.to_thread(
-        db_mod.delete_price_alert,
-        aid,
-        uid,
-        bool(user and user.get("is_admin")),
-    )
-    res = await asyncio.to_thread(_evaluate_alerts_sync, uid)
-    return JSONResponse(_sanitize_obj(res))
+    if not user:
+        return JSONResponse({"error": "Vui lòng đăng nhập để xóa cảnh báo."}, status_code=401)
+    uid = user["id"]
+    try:
+        await asyncio.to_thread(
+            db_mod.delete_price_alert,
+            aid,
+            uid,
+            bool(user.get("is_admin")),
+        )
+        res = await asyncio.to_thread(_evaluate_alerts_sync, uid)
+        return JSONResponse(_sanitize_obj(res))
+    except ValueError as ve:
+        return JSONResponse({"error": str(ve)}, status_code=403)
 
 
-def _optimize_portfolio_sync(tickers_in: list[str], capital: float, rf_rate: float = 0.045):
+def _optimize_portfolio_sync(
+    tickers_in: list[str],
+    capital: float,
+    rf_rate: float = 0.045,
+    max_weight: float = 0.45,
+    min_weight: float = 0.0,
+    use_ai_views: bool = False,
+):
     mkt = _build_market_overview_sync(False)
-    series_map: dict[str, tuple[str, list[float]]] = {}
-    for s in mkt.get("stocks", []):
-        closes = [float(c["close"]) for c in (s.get("candles") or []) if c.get("close")]
-        if len(closes) < 15:
-            closes = [float(x) for x in (s.get("spark") or []) if x]
-        if len(closes) >= 15:
-            series_map[s["ticker"].upper()] = (s["name"], closes)
-            series_map[s["code"].upper()] = (s["name"], closes)
-    for card in mkt.get("index_cards", []):
-        if card["id"] in ("GC=F", "BTC-USD"):
-            closes = [float(h["close"]) for h in (card.get("history") or []) if h.get("close")]
-            if len(closes) >= 15:
-                series_map[card["id"].upper()] = (card["title"], closes)
-
-    # Bổ sung từ artifacts nếu cần
-    for folder, tk, label in [
-        ("VCB_VN", "VCB.VN", "Vietcombank"),
-        ("FPT_VN", "FPT.VN", "CTCP FPT"),
-        ("GC_F", "GC=F", "Vàng quốc tế"),
-        ("EURUSD_X", "EURUSD=X", "EUR/USD"),
-    ]:
-        if tk not in series_map:
-            sub = _series_from_artifact(folder)
-            if sub is not None:
-                series_map[tk] = (label, [float(x) for x in sub["Close"].tolist()])
-
-    clean_tickers = []
-    skipped_tickers = []
-    seen = set()
-    for raw_t in tickers_in:
-        t = str(raw_t).strip().upper()
-        if t and t in series_map and t not in seen:
-            seen.add(t)
-            clean_tickers.append(t)
-        elif t and t not in seen and t not in skipped_tickers:
-            skipped_tickers.append(t)
-    if len(clean_tickers) < 2:
-        for fallback_t in ["VCB.VN", "FPT.VN", "HPG.VN", "GC=F"]:
-            if fallback_t in series_map and fallback_t not in seen:
-                seen.add(fallback_t)
-                clean_tickers.append(fallback_t)
-            if len(clean_tickers) >= 4:
-                break
-    clean_tickers = clean_tickers[:8]
-
-    min_len = min(len(series_map[t][1]) for t in clean_tickers)
-    min_len = max(15, min(min_len, 65))
-    price_mat = np.array([series_map[t][1][-min_len:] for t in clean_tickers], dtype=float)
-    log_rets = np.diff(np.log(np.maximum(price_mat, 1e-8)), axis=1)  # shape (k, T-1)
-
-    ann_factor = 252.0
-    mean_ann = np.mean(log_rets, axis=1) * ann_factor
-    # Giữ nguyên lợi suất lịch sử thực tế đã quan sát (không cắt ngọn hay nâng khống)
-    mu = mean_ann.copy()
-
-    cov_ann = np.cov(log_rets) * ann_factor
-    if cov_ann.ndim == 0:
-        cov_ann = np.array([[float(cov_ann)]])
-    # Regularize đường chéo nhỏ để ma trận xác định dương tuyệt đối
-    cov_ann = cov_ann + np.eye(len(clean_tickers)) * 1e-5
-    vol_ann = np.sqrt(np.diag(cov_ann))
-    corr_mat = np.corrcoef(log_rets)
-
-    k = len(clean_tickers)
-    rng = np.random.default_rng(42)
-    n_sim = 900
-    weights_sim = rng.dirichlet(np.ones(k), size=n_sim)
-    # Thêm các điểm gần biên đơn tài sản & cân bằng để đường biên hiệu quả đầy đặn
-    eye_mix = 0.85 * np.eye(k) + 0.15 / k
-    eq_w = np.ones((1, k)) / k
-    all_w = np.vstack([weights_sim, eye_mix, eq_w])
-
-    port_rets = all_w @ mu
-    port_vols = np.sqrt(np.einsum("ij,jk,ik->i", all_w, cov_ann, all_w))
-    port_sharpes = (port_rets - rf_rate) / np.maximum(port_vols, 1e-6)
-
-    idx_sharpe = int(np.argmax(port_sharpes))
-    idx_minvol = int(np.argmin(port_vols))
-    idx_eq = len(all_w) - 1
-
-    def _pack_alloc(idx_sel: int, label_name: str):
-        w = all_w[idx_sel]
-        return {
-            "name": label_name,
-            "expected_return_pct": round(float(port_rets[idx_sel] * 100.0), 2),
-            "volatility_pct": round(float(port_vols[idx_sel] * 100.0), 2),
-            "sharpe": round(float(port_sharpes[idx_sel]), 2),
-            "weights": [
-                {
-                    "ticker": clean_tickers[i],
-                    "name": series_map[clean_tickers[i]][0],
-                    "weight_pct": round(float(w[i] * 100.0), 1),
-                    "amount_vnd": round(float(w[i] * capital), 0),
-                }
-                for i in range(k)
-            ],
-        }
-
-    # Rút gọn 260 điểm đại diện cho biểu đồ SVG Scatter mượt trên trình duyệt
-    step = max(1, len(all_w) // 260)
-    frontier_pts = [
-        {
-            "vol": round(float(port_vols[i] * 100.0), 2),
-            "ret": round(float(port_rets[i] * 100.0), 2),
-            "sharpe": round(float(port_sharpes[i]), 2),
-        }
-        for i in range(0, len(all_w), step)
-    ]
-
-    assets_info = [
-        {
-            "ticker": clean_tickers[i],
-            "name": series_map[clean_tickers[i]][0],
-            "last_price": round(float(price_mat[i, -1]), 4 if price_mat[i, -1] < 10 else 2),
-            "ann_return_pct": round(float(mu[i] * 100.0), 2),
-            "ann_vol_pct": round(float(vol_ann[i] * 100.0), 2),
-        }
-        for i in range(k)
-    ]
-
-    return {
-        "tickers": clean_tickers,
-        "skipped_tickers": skipped_tickers,
-        "capital": capital,
-        "rf_rate_pct": round(rf_rate * 100.0, 2),
-        "sessions_used": int(min_len),
-        "assets": assets_info,
-        "correlation": [[round(float(corr_mat[r, c]), 2) for c in range(k)] for r in range(k)],
-        "max_sharpe": _pack_alloc(idx_sharpe, "Tối đa hóa Sharpe (Khuyên dùng)"),
-        "min_volatility": _pack_alloc(idx_minvol, "Rủi ro Thấp nhất (Phòng thủ)"),
-        "equal_weight": _pack_alloc(idx_eq, "Phân bổ Đều (Đối chứng 1/N)"),
-        "frontier": frontier_pts,
-    }
+    return optimize_multi_asset_portfolio(
+        tickers_in=tickers_in,
+        capital=capital,
+        mkt_overview=mkt,
+        artifacts_dir=ARTIFACTS_DIR,
+        adjust_vn_fn=_adjust_unadjusted_vn_splits,
+        rf_rate=rf_rate,
+        max_weight=max_weight,
+        min_weight=min_weight,
+        use_ai_views=use_ai_views,
+        allow_live_yf_1y=bool(mkt.get("live_source")),
+    )
 
 
 async def portfolio_optimize_endpoint(request: Request):
@@ -4038,8 +4144,19 @@ async def portfolio_optimize_endpoint(request: Request):
         body = {}
     tickers = body.get("tickers") or ["VCB.VN", "FPT.VN", "HPG.VN", "GC=F"]
     capital = max(1_000_000.0, float(body.get("capital", 100_000_000.0)))
+    max_weight = float(body.get("max_weight", 0.45))
+    min_weight = float(body.get("min_weight", 0.0))
+    use_ai_views = bool(body.get("use_ai_views", False))
     try:
-        res = await asyncio.to_thread(_optimize_portfolio_sync, list(tickers), capital)
+        res = await asyncio.to_thread(
+            _optimize_portfolio_sync,
+            list(tickers),
+            capital,
+            0.045,
+            max_weight,
+            min_weight,
+            use_ai_views,
+        )
         return JSONResponse(_sanitize_obj(res))
     except Exception as exc:
         return JSONResponse({"error": f"Lỗi tối ưu danh mục: {exc}"}, status_code=500)
@@ -4144,8 +4261,8 @@ async def admin_overview_endpoint(request: Request):
             {"route": k, "hits": int(v[0]), "avg_ms": float(v[1])}
             for k, v in _ENDPOINT_HITS.items()
         ]
-        tot_reqs = _TOTAL_API_REQS + sum(x["hits"] for x in ep_snapshot)
-        tot_errs = _TOTAL_API_ERRS
+        tot_reqs = int(_TOTAL_API_REQS)
+        tot_errs = int(_TOTAL_API_ERRS)
 
     # Chỉ hiển thị đúng mẫu độ trễ thật đã ghi nhận từ khi khởi động server (không sinh mẫu giả)
     samples = samples[-24:]
@@ -4170,10 +4287,17 @@ async def admin_overview_endpoint(request: Request):
     err_rate = round((tot_errs / max(1, tot_reqs)) * 100.0, 2)
     health_score = round(max(86.0, min(99.9, 99.8 - err_rate * 1.5 - max(0.0, (avg_ms - 180.0) * 0.01))), 1)
 
+    with _LIVE_CACHE_LOCK:
+        live_cache_count = len(_LIVE_CACHE)
+    with _BENCH_CACHE_LOCK:
+        bench_cache_count = len(_BENCH_CACHE)
+    with _MARKET_LOCK:
+        market_cached_flag = _MARKET_CACHE["data"] is not None
+
     data["cache_info"] = {
-        "live_cache_items": len(_LIVE_CACHE),
-        "bench_cache_items": len(_BENCH_CACHE),
-        "market_cached": _MARKET_CACHE["data"] is not None,
+        "live_cache_items": live_cache_count,
+        "bench_cache_items": bench_cache_count,
+        "market_cached": market_cached_flag,
     }
     data["telemetry"] = {
         "uptime_sec": uptime_sec,
@@ -4277,10 +4401,14 @@ async def admin_maintenance_endpoint(request: Request):
     body = await request.json()
     act = str(body.get("action", ""))
     if act == "clear_cache":
-        with _LIVE_CACHE_LOCK if "_LIVE_CACHE_LOCK" in globals() else _TF_LOCK:
+        with _LIVE_CACHE_LOCK:
             _LIVE_CACHE.clear()
         with _BENCH_CACHE_LOCK:
             _BENCH_CACHE.clear()
+        with _FORWARD_CACHE_LOCK:
+            _FORWARD_CACHE.clear()
+        with _REALIZED_YF_LOCK:
+            _REALIZED_YF_CACHE.clear()
         with _MARKET_LOCK:
             _MARKET_CACHE["ts"] = 0.0
             _MARKET_CACHE["data"] = None
@@ -4297,7 +4425,10 @@ async def admin_maintenance_endpoint(request: Request):
     return JSONResponse({"error": "Tác vụ bảo trì không hợp lệ."}, status_code=400)
 
 
-import news_service
+try:
+    from backend import news_service
+except ImportError:
+    import news_service  # type: ignore
 
 
 async def market_news_endpoint(request: Request):
@@ -4314,51 +4445,55 @@ middleware = [
         allow_headers=["*"],
     ),
     Middleware(_TelemetryMiddleware),
+    Middleware(RateLimitMiddleware),
 ]
 
-routes = [
-    Route("/api/health", health_endpoint, methods=["GET"]),
-    Route("/api/news", market_news_endpoint, methods=["GET"]),
-    Route("/api/market-overview", market_overview_endpoint, methods=["GET"]),
-    Route("/api/market-stream", market_stream_endpoint, methods=["GET"]),
-    Route("/api/benchmarks", list_benchmarks, methods=["GET"]),
-    Route("/api/benchmark/{folder}", get_benchmark_detail, methods=["GET"]),
-    Route("/api/benchmark/{folder}/csv", download_benchmark_csv, methods=["GET"]),
-    Route("/api/live-forecast", live_forecast_endpoint, methods=["POST"]),
-    Route("/api/live-forecast/jobs", start_live_job, methods=["POST"]),
-    Route("/api/live-forecast/jobs/{job_id}", get_live_job, methods=["GET"]),
-    Route("/api/forecast-history", forecast_history_endpoint, methods=["GET"]),
-    Route("/api/portfolio/optimize", portfolio_optimize_endpoint, methods=["POST"]),
-    Route("/api/alerts", alerts_endpoint, methods=["GET", "POST"]),
-    Route("/api/alerts/{alert_id:int}", alert_delete_endpoint, methods=["DELETE"]),
-    Route("/api/copilot/status", copilot_status, methods=["GET"]),
-    Route("/api/copilot", copilot_chat, methods=["POST"]),
-    Route("/api/db/status", db_status_endpoint, methods=["GET"]),
-    Route("/api/auth/register", auth_register_endpoint, methods=["POST"]),
-    Route("/api/auth/login", auth_login_endpoint, methods=["POST"]),
-    Route("/api/auth/forgot-password", auth_forgot_password_endpoint, methods=["POST"]),
-    Route("/api/auth/reset-password", auth_reset_password_endpoint, methods=["POST"]),
-    Route("/api/auth/me", auth_me_endpoint, methods=["GET"]),
-    Route("/api/auth/logout", auth_logout_endpoint, methods=["POST"]),
-    Route("/api/profile", profile_update_endpoint, methods=["PUT"]),
-    Route("/api/profile/password", profile_password_endpoint, methods=["PUT"]),
-    Route("/api/profile/avatar", profile_avatar_upload_endpoint, methods=["POST"]),
-    Route("/api/admin/overview", admin_overview_endpoint, methods=["GET"]),
-    Route("/api/admin/users", admin_users_endpoint, methods=["GET", "POST"]),
-    Route("/api/admin/users/{user_id:int}", admin_user_item_endpoint, methods=["PUT", "DELETE"]),
-    Route("/api/admin/comments/{comment_id:int}", admin_delete_comment_endpoint, methods=["DELETE"]),
-    Route("/api/admin/forecasts/{forecast_id:int}", admin_delete_forecast_endpoint, methods=["DELETE"]),
-    Route("/api/admin/audit-logs", admin_audit_logs_endpoint, methods=["GET"]),
-    Route("/api/admin/maintenance", admin_maintenance_endpoint, methods=["POST"]),
-    Route("/api/community/posts", community_posts_endpoint, methods=["GET", "POST"]),
-    Route("/api/community/posts/{post_id:int}", community_post_item_endpoint, methods=["PUT", "DELETE"]),
-    Route("/api/community/posts/{post_id:int}/comments", community_comment_endpoint, methods=["POST"]),
-    Route("/api/community/posts/{post_id:int}/like", community_like_endpoint, methods=["POST"]),
-    Route("/api/community/posts/{post_id:int}/bookmark", community_bookmark_endpoint, methods=["POST"]),
-    Route("/api/watchlist/toggle", watchlist_toggle_endpoint, methods=["POST"]),
-    Mount("/artifacts", StaticFiles(directory=ARTIFACTS_DIR), name="artifacts"),
-    Mount("/uploads", StaticFiles(directory=os.path.join(BASE_DIR, "backend", "cloud_uploads")), name="uploads"),
-]
+routes = build_all_routes(
+    handlers={
+        "health": health_endpoint,
+        "market_news": market_news_endpoint,
+        "market_overview": market_overview_endpoint,
+        "market_stream": market_stream_endpoint,
+        "list_benchmarks": list_benchmarks,
+        "get_benchmark_detail": get_benchmark_detail,
+        "download_benchmark_csv": download_benchmark_csv,
+        "live_forecast": live_forecast_endpoint,
+        "start_live_job": start_live_job,
+        "get_live_job": get_live_job,
+        "cancel_live_job": cancel_live_job,
+        "forecast_history": forecast_history_endpoint,
+        "portfolio_optimize": portfolio_optimize_endpoint,
+        "alerts": alerts_endpoint,
+        "alert_delete": alert_delete_endpoint,
+        "copilot_status": copilot_status,
+        "copilot_chat": copilot_chat,
+        "db_status": db_status_endpoint,
+        "auth_register": auth_register_endpoint,
+        "auth_login": auth_login_endpoint,
+        "auth_forgot_password": auth_forgot_password_endpoint,
+        "auth_reset_password": auth_reset_password_endpoint,
+        "auth_me": auth_me_endpoint,
+        "auth_logout": auth_logout_endpoint,
+        "profile_update": profile_update_endpoint,
+        "profile_password": profile_password_endpoint,
+        "profile_avatar_upload": profile_avatar_upload_endpoint,
+        "admin_overview": admin_overview_endpoint,
+        "admin_users": admin_users_endpoint,
+        "admin_user_item": admin_user_item_endpoint,
+        "admin_delete_comment": admin_delete_comment_endpoint,
+        "admin_delete_forecast": admin_delete_forecast_endpoint,
+        "admin_audit_logs": admin_audit_logs_endpoint,
+        "admin_maintenance": admin_maintenance_endpoint,
+        "community_posts": community_posts_endpoint,
+        "community_post_item": community_post_item_endpoint,
+        "community_comment": community_comment_endpoint,
+        "community_like": community_like_endpoint,
+        "community_bookmark": community_bookmark_endpoint,
+        "watchlist_toggle": watchlist_toggle_endpoint,
+    },
+    artifacts_dir=ARTIFACTS_DIR,
+    uploads_dir=os.path.join(BASE_DIR, "backend", "cloud_uploads"),
+)
 
 import contextlib
 
@@ -4384,6 +4519,7 @@ def _warmup_background():
 
     for fn in (_warm_market, _warm_news, _warm_db):
         threading.Thread(target=fn, daemon=True).start()
+    start_proactive_alert_daemon(_build_alert_lookup_sync, db_mod, interval_sec=180.0)
 
 
 @contextlib.asynccontextmanager

@@ -27,6 +27,8 @@ export default function AlertsPopover({
   const [triggeredCount, setTriggeredCount] = useState(0);
   const [loading, setLoading] = useState(false);
   const [creating, setCreating] = useState(false);
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [smtpReady, setSmtpReady] = useState<boolean>(false);
 
   const [ticker, setTicker] = useState("FPT.VN");
   const [condType, setCondType] = useState<PriceAlertItem["condition_type"]>("price_above");
@@ -43,6 +45,7 @@ export default function AlertsPopover({
         const d = await res.json();
         setAlerts(d.alerts || []);
         setTriggeredCount(d.triggered_count || 0);
+        setSmtpReady(Boolean(d.smtp_configured));
       }
     } catch {}
   }, [authToken]);
@@ -58,6 +61,7 @@ export default function AlertsPopover({
     const num = Number(threshold);
     if (Number.isNaN(num)) return;
     setCreating(true);
+    setActionError(null);
     try {
       const headers: Record<string, string> = { "Content-Type": "application/json" };
       if (authToken) headers["Authorization"] = `Bearer ${authToken}`;
@@ -71,11 +75,13 @@ export default function AlertsPopover({
           note: note.trim(),
         }),
       });
+      const d = await res.json().catch(() => ({}));
       if (res.ok) {
-        const d = await res.json();
         setAlerts(d.alerts || []);
         setTriggeredCount(d.triggered_count || 0);
         setNote("");
+      } else {
+        setActionError(d.error || "Không thể tạo cảnh báo.");
       }
     } finally {
       setCreating(false);
@@ -84,15 +90,18 @@ export default function AlertsPopover({
 
   const handleDelete = async (id: number) => {
     setLoading(true);
+    setActionError(null);
     try {
       const headers: Record<string, string> = authToken
         ? { Authorization: `Bearer ${authToken}` }
         : {};
       const res = await fetch(`/api/alerts/${id}`, { method: "DELETE", headers });
+      const d = await res.json().catch(() => ({}));
       if (res.ok) {
-        const d = await res.json();
         setAlerts(d.alerts || []);
         setTriggeredCount(d.triggered_count || 0);
+      } else {
+        setActionError(d.error || "Không thể xóa cảnh báo này.");
       }
     } finally {
       setLoading(false);
@@ -136,6 +145,7 @@ export default function AlertsPopover({
               </div>
               <div className="text-[10.5px] text-slate-400">
                 Đồng bộ đám mây • Khớp {triggeredCount}/{alerts.length} điều kiện
+                {smtpReady ? " • Gmail Auto-Notify bật" : ""}
               </div>
             </div>
             <button
@@ -218,6 +228,12 @@ export default function AlertsPopover({
             </div>
           </form>
 
+          {actionError && (
+            <div className="mt-2 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] text-rose-400">
+              {actionError}
+            </div>
+          )}
+
           {/* Danh sách cảnh báo */}
           <div className="mt-3 max-h-[270px] space-y-2 overflow-y-auto pr-0.5">
             {alerts.length === 0 ? (
@@ -256,20 +272,29 @@ export default function AlertsPopover({
                             Đang canh
                           </span>
                         )}
+                        {a.email_notified && (
+                          <span className="rounded-full bg-sky-500/15 px-2 py-0.5 text-[9.5px] font-semibold text-sky-400">
+                            Đã báo Gmail
+                          </span>
+                        )}
                       </div>
                       <div className="mt-0.5 text-[11px] text-slate-600 dark:text-slate-300">
                         {CONDITION_LABELS[a.condition_type]}{" "}
                         <b className="font-mono text-sky-400">
                           {a.condition_type.includes("pct")
                             ? `${a.threshold}%`
-                            : fmtPrice(a.threshold, a.threshold < 10)}
+                            : a.condition_type.includes("rsi")
+                              ? a.threshold.toFixed(1)
+                              : fmtPrice(a.threshold, a.threshold < 10)}
                         </b>{" "}
                         <span className="text-slate-400">
                           (Hiện tại:{" "}
                           <b className="font-mono text-slate-900 dark:text-white">
                             {a.condition_type.includes("pct")
                               ? `${a.current_value}%`
-                              : fmtPrice(a.current_value, a.current_value < 10)}
+                              : a.condition_type.includes("rsi")
+                                ? a.current_value.toFixed(1)
+                                : fmtPrice(a.current_value, a.current_value < 10)}
                           </b>
                           )
                         </span>

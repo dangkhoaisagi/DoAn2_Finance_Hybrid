@@ -19,6 +19,7 @@ backend/*.db-shm
 backend/*_cache.json
 backend/*.tmp
 backend/cloud_uploads/
+artifacts/live_models/
 
 # Next.js / Node.js
 frontend/node_modules/

@@ -1,0 +1,43 @@
+# Đóng gói Full-Stack FinQuant PRO (Python AI Backend + Next.js Frontend)
+# Chạy toàn bộ hệ thống bằng 1 lệnh: docker compose up --build -d
+
+services:
+  finquant-backend:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: finquant-backend
+    restart: unless-stopped
+    env_file:
+      - path: .env
+        required: false
+    environment:
+      - PORT=8000
+      - PYTHONUNBUFFERED=1
+    ports:
+      - "8000:8000"
+    volumes:
+      - ./artifacts:/app/artifacts
+      - ./backend/cloud_uploads:/app/backend/cloud_uploads
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/health"]
+      interval: 20s
+      timeout: 6s
+      retries: 5
+      start_period: 25s
+
+  finquant-frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: finquant-frontend
+    restart: unless-stopped
+    depends_on:
+      finquant-backend:
+        condition: service_healthy
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - BACKEND_URL=http://finquant-backend:8000
+    ports:
+      - "3000:3000"

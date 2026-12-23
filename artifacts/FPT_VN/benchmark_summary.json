@@ -22,25 +22,25 @@
       "RMSE": 20706.878149107728,
       "MAE": 15996.473341134224,
       "MAPE": 18.869742206667375,
-      "DA": 38.074398249452955
+      "DA": 44.50127877237852
     },
     "LSTM (Đơn lẻ)": {
       "RMSE": 4286.430006438441,
       "MAE": 3643.007051764223,
       "MAPE": 4.761903476899936,
-      "DA": 40.70021881838075
+      "DA": 47.570332480818415
     },
     "Hybrid (Thuần kỹ thuật)": {
       "RMSE": 1667.5788113595536,
       "MAE": 1175.1900674854808,
       "MAPE": 1.4457649779613568,
-      "DA": 43.32603938730853
+      "DA": 50.63938618925832
     },
     "Hybrid + Vĩ mô (Full)": {
       "RMSE": 1778.0425796452355,
       "MAE": 1274.9906312869466,
       "MAPE": 1.5671953041185596,
-      "DA": 41.79431072210066
+      "DA": 48.84910485933504
     }
   },
   "backtest": {
@@ -62,7 +62,7 @@
       "RMSE_Std": 326.4380654805117,
       "MAE_Mean": 953.6854591348568,
       "MAPE_Mean": 1.1861810602117322,
-      "DA_Mean": NaN
+      "DA_Mean": null
     },
     {
       "Mô hình": "Prophet (Đơn lẻ)",
@@ -70,7 +70,7 @@
       "RMSE_Std": 7446.680503864802,
       "MAE_Mean": 11180.545567555995,
       "MAPE_Mean": 13.568026182634837,
-      "DA_Mean": 42.146275062941726
+      "DA_Mean": 47.671386977088986
     },
     {
       "Mô hình": "LSTM (Đơn lẻ)",
@@ -78,7 +78,7 @@
       "RMSE_Std": 4666.614148424685,
       "MAE_Mean": 6773.398594467381,
       "MAPE_Mean": 8.300693753082372,
-      "DA_Mean": 42.24594860011526
+      "DA_Mean": 47.784127088875344
     },
     {
       "Mô hình": "Hybrid (Thuần kỹ thuật)",
@@ -86,7 +86,7 @@
       "RMSE_Std": 302.40041479735373,
       "MAE_Mean": 1004.1370615054439,
       "MAPE_Mean": 1.254361622740384,
-      "DA_Mean": 45.843163238996574
+      "DA_Mean": 51.85291397060247
     },
     {
       "Mô hình": "Hybrid + Vĩ mô (Full)",
@@ -94,7 +94,78 @@
       "RMSE_Std": 300.066684526201,
       "MAE_Mean": 1011.2771925943656,
       "MAPE_Mean": 1.2659959460246182,
-      "DA_Mean": 45.985388797888795
+      "DA_Mean": 52.01378440685949
     }
-  ]
+  ],
+  "statistical_tests": {
+    "candidate_model": "Hybrid + Vĩ mô (Full)",
+    "dm_comparisons": [
+      {
+        "baseline_model": "Prophet (Đơn lẻ)",
+        "baseline_col": "Prophet",
+        "n_obs": 457,
+        "dm_stat": -15.3149,
+        "p_value": 1e-06,
+        "significant_95": true,
+        "significant_99": true,
+        "significance_code": "*** (p < 0.01)",
+        "candidate_better": true,
+        "loss_reduction_pct": 91.41,
+        "conclusion": "Hybrid vượt trội có ý nghĩa thống kê (*** (p < 0.01), giảm 91.4% RMSE)."
+      },
+      {
+        "baseline_model": "LSTM (Đơn lẻ)",
+        "baseline_col": "LSTM",
+        "n_obs": 457,
+        "dm_stat": -15.6698,
+        "p_value": 1e-06,
+        "significant_95": true,
+        "significant_99": true,
+        "significance_code": "*** (p < 0.01)",
+        "candidate_better": true,
+        "loss_reduction_pct": 58.52,
+        "conclusion": "Hybrid vượt trội có ý nghĩa thống kê (*** (p < 0.01), giảm 58.5% RMSE)."
+      },
+      {
+        "baseline_model": "Hybrid (Thuần kỹ thuật)",
+        "baseline_col": "Hybrid_Tech",
+        "n_obs": 457,
+        "dm_stat": 4.0989,
+        "p_value": 4.9e-05,
+        "significant_95": true,
+        "significant_99": true,
+        "significance_code": "*** (p < 0.01)",
+        "candidate_better": false,
+        "loss_reduction_pct": -6.62,
+        "conclusion": "Mô hình đối chứng có sai số thấp hơn có ý nghĩa thống kê (*** (p < 0.01))."
+      },
+      {
+        "baseline_model": "Naive Baseline",
+        "baseline_col": "Naive",
+        "n_obs": 457,
+        "dm_stat": 3.8691,
+        "p_value": 0.000125,
+        "significant_95": true,
+        "significant_99": true,
+        "significance_code": "*** (p < 0.01)",
+        "candidate_better": false,
+        "loss_reduction_pct": -9.34,
+        "conclusion": "Mô hình đối chứng có sai số thấp hơn có ý nghĩa thống kê (*** (p < 0.01))."
+      }
+    ],
+    "uncertainty_calibration": {
+      "method": "MC Dropout + Split Conformal (ACI)",
+      "conformal_q95": 2.2918,
+      "effective_q95_mean": 2.5672,
+      "nominal_pct": 95.0,
+      "picp_pct": 94.97,
+      "coverage_gap_pct": -0.03,
+      "mpiw": 7345.12,
+      "pinaw_pct": 11.36,
+      "relative_width_pct": 9.02,
+      "covered_sessions": 434,
+      "total_sessions": 457,
+      "calibration_grade": "Hiệu chuẩn Chuẩn xác (Well-Calibrated)"
+    }
+  }
 }

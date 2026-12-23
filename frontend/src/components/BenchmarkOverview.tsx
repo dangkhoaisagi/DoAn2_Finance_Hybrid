@@ -23,7 +23,7 @@ import {
   Users,
   Zap,
 } from "lucide-react";
-import { BenchmarkItem, MarketStockItem } from "@/types/finance";
+import { BenchmarkItem, MarketStockItem, StatisticalTestsReport } from "@/types/finance";
 import { fmtPrice } from "@/components/FinancialCharts";
 import { NavTab } from "@/components/Navbar";
 
@@ -826,5 +826,165 @@ export function MultiAssetOverview({
         </table>
       </div>
     </div>
+  );
+}
+
+/** Khối Kiểm định Thống kê Diebold–Mariano (HLN) & Hiệu chuẩn Bất định CI 95% (PICP / MPIW) */
+export function StatisticalValidationCard({
+  ticker,
+  isFx = false,
+  report,
+}: {
+  ticker: string;
+  isFx?: boolean;
+  report?: StatisticalTestsReport | null;
+}) {
+  if (!report) return null;
+  const cal = report.uncertainty_calibration;
+  const dms = report.dm_comparisons || [];
+
+  return (
+    <section className="bento-card rounded-2xl border border-slate-200/90 bg-white/95 p-5 shadow-sm dark:border-white/[0.08] dark:bg-obsidian-900/95 sm:p-6">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 border-b border-slate-200/80 pb-3.5 dark:border-white/[0.07]">
+        <div className="flex items-center gap-2.5">
+          <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-emerald-500/12 text-emerald-500">
+            <ShieldCheck className="h-5 w-5" />
+          </span>
+          <div>
+            <h3 className="text-base font-bold text-slate-900 dark:text-white">
+              Kiểm định Ý nghĩa Thống kê Diebold–Mariano &amp; Hiệu chuẩn Split Conformal CI 95% — {ticker}
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Hiệu chỉnh Harvey–Leybourne–Newbold (1997) &amp; {cal?.method || "MC Dropout + Split Conformal (ACI)"} — Zero Data Leakage
+            </p>
+          </div>
+        </div>
+        {cal && (
+          <div className="flex flex-wrap items-center gap-2">
+            {cal.conformal_q95 != null && (
+              <span className="inline-flex items-center gap-1 rounded-full border border-sky-500/35 bg-sky-500/12 px-2.5 py-1 font-mono text-[11px] font-bold text-sky-600 dark:text-sky-400">
+                Conformal q95: {cal.conformal_q95.toFixed(2)}
+                {cal.effective_q95_mean != null && Math.abs(cal.effective_q95_mean - cal.conformal_q95) >= 0.02
+                  ? ` → ACI ${cal.effective_q95_mean.toFixed(2)}`
+                  : ""}
+              </span>
+            )}
+            <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3 py-1 font-mono text-xs font-bold text-emerald-600 dark:text-emerald-400">
+              PICP 95%: {cal.picp_pct.toFixed(2)}% ({cal.covered_sessions}/{cal.total_sessions} phiên)
+            </span>
+          </div>
+        )}
+      </div>
+
+      {cal && (
+        <div className="mb-4 grid grid-cols-2 gap-3 lg:grid-cols-4">
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-white/[0.07] dark:bg-obsidian-950/60">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Độ bao phủ thực tế (PICP)
+            </div>
+            <div className="mt-1 font-mono text-lg font-extrabold text-emerald-500">
+              {cal.picp_pct.toFixed(2)}%
+            </div>
+            <div className="text-[10.5px] text-slate-400">
+              Mục tiêu danh nghĩa: {cal.nominal_pct}% ({cal.coverage_gap_pct >= 0 ? "+" : ""}
+              {cal.coverage_gap_pct.toFixed(2)}%)
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-white/[0.07] dark:bg-obsidian-950/60">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Độ rộng tuyệt đối (MPIW)
+            </div>
+            <div className="mt-1 font-mono text-lg font-extrabold text-slate-900 dark:text-white">
+              {fmtPrice(cal.mpiw, isFx)}
+            </div>
+            <div className="text-[10.5px] text-slate-400">
+              Độ rộng tương đối: ±{(cal.relative_width_pct / 2).toFixed(2)}%
+            </div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-white/[0.07] dark:bg-obsidian-950/60">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Độ rộng chuẩn hóa (PINAW)
+            </div>
+            <div className="mt-1 font-mono text-lg font-extrabold text-sky-500">
+              {cal.pinaw_pct.toFixed(2)}%
+            </div>
+            <div className="text-[10.5px] text-slate-400">Chuẩn hóa theo biên độ tập Test</div>
+          </div>
+
+          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-white/[0.07] dark:bg-obsidian-950/60">
+            <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+              Xếp hạng Hiệu chuẩn CI 95%
+            </div>
+            <div className="mt-1 text-xs font-extrabold text-amber-500 dark:text-amber-400">
+              {cal.calibration_grade}
+            </div>
+            <div className="text-[10.5px] text-slate-400">
+              {cal.conformal_q95 != null
+                ? `Split Conformal q95 = ${cal.conformal_q95.toFixed(2)} (vs 1.96 Gauss)`
+                : "50 kịch bản MC Dropout + Aleatoric"}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {dms.length > 0 && (
+        <div className="overflow-x-auto rounded-xl border border-slate-200 dark:border-white/[0.08]">
+          <table className="w-full min-w-[680px] text-left text-xs">
+            <thead className="bg-slate-100 font-bold uppercase text-slate-700 dark:bg-obsidian-800 dark:text-slate-300">
+              <tr>
+                <th className="px-3.5 py-2.5">Mô hình Đối chứng</th>
+                <th className="px-3.5 py-2.5 text-right">Thống kê DM (HLN)</th>
+                <th className="px-3.5 py-2.5 text-right">p-value</th>
+                <th className="px-3.5 py-2.5 text-right">Giảm RMSE</th>
+                <th className="px-3.5 py-2.5">Mức ý nghĩa</th>
+                <th className="px-3.5 py-2.5">Kết luận Học thuật</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-200/70 font-mono dark:divide-white/[0.06]">
+              {dms.map((dm) => (
+                <tr key={dm.baseline_col} className="hover:bg-slate-50/70 dark:hover:bg-obsidian-850">
+                  <td className="px-3.5 py-2.5 font-sans font-bold text-slate-900 dark:text-white">
+                    {dm.baseline_model}
+                  </td>
+                  <td
+                    className={`px-3.5 py-2.5 text-right font-bold ${
+                      dm.dm_stat < 0 ? "text-emerald-500" : "text-slate-500"
+                    }`}
+                  >
+                    {dm.dm_stat.toFixed(3)}
+                  </td>
+                  <td className="px-3.5 py-2.5 text-right">
+                    {dm.p_value <= 0.0001 ? "< 0.0001" : dm.p_value.toFixed(4)}
+                  </td>
+                  <td
+                    className={`px-3.5 py-2.5 text-right font-bold ${
+                      dm.loss_reduction_pct >= 0 ? "text-emerald-500" : "text-rose-500"
+                    }`}
+                  >
+                    {dm.loss_reduction_pct >= 0 ? `-${dm.loss_reduction_pct.toFixed(1)}%` : `+${Math.abs(dm.loss_reduction_pct).toFixed(1)}%`}
+                  </td>
+                  <td className="px-3.5 py-2.5">
+                    <span
+                      className={`rounded-full px-2 py-0.5 text-[10.5px] font-bold ${
+                        dm.significant_95 && dm.candidate_better
+                          ? "bg-emerald-500/15 text-emerald-500"
+                          : "bg-slate-500/15 text-slate-400"
+                      }`}
+                    >
+                      {dm.significance_code}
+                    </span>
+                  </td>
+                  <td className="px-3.5 py-2.5 font-sans text-slate-600 dark:text-slate-300">
+                    {dm.conclusion}
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </section>
   );
 }

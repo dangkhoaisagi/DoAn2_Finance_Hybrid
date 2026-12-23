@@ -1,10 +1,12 @@
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  distDir: process.env.VERCEL
-    ? ".next"
-    : process.env.NODE_ENV === "production"
-      ? ".next-build"
-      : ".next",
+  distDir:
+    process.env.VERCEL || process.env.DOCKER_BUILD
+      ? ".next"
+      : process.env.NODE_ENV === "production"
+        ? ".next-build"
+        : ".next",
+  ...(process.env.DOCKER_BUILD ? { output: "standalone" } : {}),
   experimental: {
     proxyTimeout: 120000,
   },

@@ -22,6 +22,7 @@ import {
   LiveJobStatus,
 } from "@/types/finance";
 import { LiveForecastChart, fmtPrice } from "@/components/FinancialCharts";
+import { StatisticalValidationCard } from "@/components/BenchmarkOverview";
 
 const QUICK_LIVE_TICKERS = ["VNM.VN", "HPG.VN", "SSI.VN", "AAPL", "GC=F", "BTC-USD"];
 
@@ -32,6 +33,10 @@ export default function LiveForecastTab({
   setLiveYears,
   liveHorizon,
   setLiveHorizon,
+  liveForceRetrain = false,
+  setLiveForceRetrain,
+  liveUseMacro = true,
+  setLiveUseMacro,
   liveLoading,
   liveJob,
   liveError,
@@ -49,6 +54,10 @@ export default function LiveForecastTab({
   setLiveYears: (v: number) => void;
   liveHorizon: number;
   setLiveHorizon: (v: number) => void;
+  liveForceRetrain?: boolean;
+  setLiveForceRetrain?: (v: boolean) => void;
+  liveUseMacro?: boolean;
+  setLiveUseMacro?: (v: boolean) => void;
   liveLoading: boolean;
   liveJob: LiveJobStatus | null;
   liveError: string | null;
@@ -92,7 +101,7 @@ export default function LiveForecastTab({
           <div className="lg:col-span-6">
             <div className="mb-3 flex flex-wrap items-center gap-2">
               <span className="inline-flex items-center gap-1.5 rounded-full border border-rose-500/35 bg-rose-500/12 px-3.5 py-1 text-xs font-bold text-rose-600 dark:text-rose-400">
-                <Zap className="h-3.5 w-3.5" /> Động cơ Đa biến 7 Chỉ báo Kỹ thuật
+                <Zap className="h-3.5 w-3.5" /> Động cơ Đa biến: 7 Kỹ thuật + Vĩ mô &amp; Fast Cache (&lt;1s)
               </span>
               <span className="rounded-full border border-slate-200 bg-slate-100 px-3 py-1 font-mono text-[11px] font-bold uppercase text-slate-600 dark:border-white/[0.08] dark:bg-obsidian-800 dark:text-slate-300">
                 {liveTicker.endsWith("-USD") ? "CRYPTO 24/7 LIÊN TỤC" : "NGÀY LÀM VIỆC MON–FRI"}
@@ -105,8 +114,9 @@ export default function LiveForecastTab({
               </span>
             </h1>
             <p className="mt-2 text-sm leading-relaxed text-slate-600 dark:text-slate-400">
-              Huấn luyện trực tiếp Rolling Log-Prophet + LSTM (7 biến: Res_Ret, Log_Ret, SMA_Dist,
-              EMA_Dist, MACD_Pct, BB_Pos, RSI_Norm) và mô phỏng động 50 kịch bản Monte Carlo.
+              Huấn luyện Rolling Log-Prophet + LSTM đa biến kết hợp 7 chỉ báo kỹ thuật dừng với biến
+              ngoại sinh vĩ mô liên thị trường (S&amp;P 500, USD/VND, DXY, US10Y), lưu cache trọng số
+              trên đĩa để suy luận tức thì &lt; 1 giây và kiểm định Diebold–Mariano + PICP 95%.
             </p>
 
             <div className="mt-4 flex flex-wrap items-center gap-1.5">
@@ -173,6 +183,27 @@ export default function LiveForecastTab({
                   <span>30 phiên</span>
                 </div>
               </div>
+            </div>
+
+            <div className="mt-3 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-slate-200/80 bg-white/80 px-3 py-2 text-xs dark:border-white/[0.07] dark:bg-obsidian-900/70">
+              <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-slate-700 dark:text-slate-200">
+                <input
+                  type="checkbox"
+                  checked={liveUseMacro}
+                  onChange={(e) => setLiveUseMacro?.(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-rose-600"
+                />
+                <span>Ghép biến ngoại sinh Vĩ mô (S&amp;P500 / USDVND / DXY / US10Y)</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2 font-semibold text-slate-600 dark:text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={liveForceRetrain}
+                  onChange={(e) => setLiveForceRetrain?.(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-rose-600"
+                />
+                <span>Huấn luyện lại từ đầu (bỏ qua Fast Cache)</span>
+              </label>
             </div>
 
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2.5">
@@ -331,6 +362,20 @@ export default function LiveForecastTab({
         </section>
       ) : (
         <>
+          <div className="flex flex-wrap items-center gap-2 text-xs">
+            {liveResult.fast_cache_hit && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/12 px-3 py-1 font-mono font-bold text-emerald-500">
+                <Zap className="h-3.5 w-3.5" /> Fast Inference:{" "}
+                {liveResult.inference_ms != null ? `${liveResult.inference_ms} ms` : "< 1 giây"} (nạp trọng số đã lưu)
+              </span>
+            )}
+            {liveResult.macro_features && liveResult.macro_features.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/12 px-3 py-1 font-mono font-bold text-sky-500">
+                Vĩ mô ngoại sinh: {liveResult.macro_features.join(" + ")}
+              </span>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 gap-4 lg:grid-cols-4">
             {(() => {
               const isSm = liveResult.last_close < 10;
@@ -404,6 +449,14 @@ export default function LiveForecastTab({
               isDark={isDark}
             />
           </div>
+
+          {liveResult.statistical_tests && (
+            <StatisticalValidationCard
+              ticker={liveResult.ticker}
+              isFx={liveResult.last_close < 10}
+              report={liveResult.statistical_tests}
+            />
+          )}
 
           <div className="luxury-card rounded-3xl border border-slate-200/90 bg-white p-6 shadow-sm dark:border-white/[0.08] dark:bg-obsidian-900">
             <div className="mb-4 flex items-center justify-between">

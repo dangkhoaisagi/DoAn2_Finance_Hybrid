@@ -103,6 +103,8 @@ export default function PortfolioTab({
         : ["VCB.VN", "FPT.VN", "HPG.VN", "GC=F"]
   );
   const [capital, setCapital] = useState<number>(savedCapital ?? 100_000_000);
+  const [maxWeightPct, setMaxWeightPct] = useState<number>(45);
+  const [useAiViews, setUseAiViews] = useState<boolean>(false);
   const [activeMode, setActiveMode] = useState<"max_sharpe" | "min_volatility" | "equal_weight">(
     "max_sharpe"
   );
@@ -121,30 +123,38 @@ export default function PortfolioTab({
     });
   };
 
-  const runOptimize = useCallback(async (tks: string[], cap: number) => {
-    if (tks.length < 2) {
-      setError("Vui lòng chọn ít nhất 2 mã tài sản để tối ưu hóa hiệp phương sai.");
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    try {
-      const res = await fetch("/api/portfolio/optimize", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ tickers: tks, capital: cap }),
-      });
-      const d = await res.json();
-      if (!res.ok) throw new Error(d.error || "Không tối ưu được phân bổ vốn.");
-      const typed = d as PortfolioOptimizationResponse;
-      setData(typed);
-      onResultChange?.(typed);
-    } catch (err: unknown) {
-      setError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
-    } finally {
-      setLoading(false);
-    }
-  }, [onResultChange]);
+  const runOptimize = useCallback(
+    async (tks: string[], cap: number, maxWPct = maxWeightPct, aiViews = useAiViews) => {
+      if (tks.length < 2) {
+        setError("Vui lòng chọn ít nhất 2 mã tài sản để tối ưu hóa hiệp phương sai.");
+        return;
+      }
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch("/api/portfolio/optimize", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            tickers: tks,
+            capital: cap,
+            max_weight: maxWPct / 100.0,
+            use_ai_views: aiViews,
+          }),
+        });
+        const d = await res.json();
+        if (!res.ok) throw new Error(d.error || "Không tối ưu được phân bổ vốn.");
+        const typed = d as PortfolioOptimizationResponse;
+        setData(typed);
+        onResultChange?.(typed);
+      } catch (err: unknown) {
+        setError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
+      } finally {
+        setLoading(false);
+      }
+    },
+    [onResultChange, maxWeightPct, useAiViews]
+  );
 
   const allAssets = useMemo<SelectableAsset[]>(() => {
     const byTk = new Map<string, SelectableAsset>();
@@ -265,21 +275,19 @@ export default function PortfolioTab({
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div>
             <div className="mb-2 inline-flex items-center gap-1.5 rounded-full border border-sky-400/35 bg-sky-500/10 px-3 py-1 text-xs font-bold text-sky-500 dark:text-sky-400">
-              <Sparkles className="h-3.5 w-3.5" /> Phân bổ vốn Markowitz • 900 Kịch bản Monte Carlo
+              <Sparkles className="h-3.5 w-3.5" /> Markowitz 252 Phiên • Ledoit–Wolf Shrinkage &amp; SLSQP
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white sm:text-3xl">
               Tối ưu hóa Phân bổ vốn Đa Tài sản
             </h1>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-              Tìm và chọn từ toàn bộ{" "}
-              <b className="text-slate-700 dark:text-slate-200">
-                {marketStocks.length > 0 ? marketStocks.length : 96} mã 3 sàn (HOSE · HNX · UPCoM)
-              </b>{" "}
-              cùng Vàng, Bitcoin để tìm Đường biên Hiệu quả (Efficient Frontier)
+              Khớp lịch giao dịch chuẩn 1 năm (252 phiên), quy đổi tỷ giá USD/VND, co rút hiệp phương sai{" "}
+              <b className="text-slate-700 dark:text-slate-200">Ledoit–Wolf</b>, giới hạn trần tỷ trọng và đo rủi ro đuôi{" "}
+              <b className="text-rose-500 dark:text-rose-400">CVaR 95%</b>
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2.5">
+          <div className="flex flex-wrap items-end gap-3">
             <div>
               <label className="mb-1 block text-[10.5px] font-bold uppercase text-slate-400">
                 Tổng vốn phân bổ (VNĐ)
@@ -301,11 +309,37 @@ export default function PortfolioTab({
                 <option value={5_000_000_000}>5,000,000,000 ₫</option>
               </select>
             </div>
+
+            <div className="min-w-[140px]">
+              <label className="mb-1 block text-[10.5px] font-bold uppercase text-slate-400">
+                Trần tỷ trọng / mã: <span className="font-mono text-sky-400">{maxWeightPct}%</span>
+              </label>
+              <input
+                type="range"
+                min={25}
+                max={100}
+                step={5}
+                value={maxWeightPct}
+                onChange={(e) => setMaxWeightPct(Number(e.target.value))}
+                className="h-2.5 w-full accent-[#157cff]"
+              />
+            </div>
+
+            <label className="inline-flex h-10 cursor-pointer items-center gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 text-xs font-bold text-slate-700 dark:border-white/[0.1] dark:bg-obsidian-950 dark:text-slate-200">
+              <input
+                type="checkbox"
+                checked={useAiViews}
+                onChange={(e) => setUseAiViews(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-[#157cff]"
+              />
+              <span>Black–Litterman AI</span>
+            </label>
+
             <button
               type="button"
               disabled={loading}
-              onClick={() => runOptimize(selectedTickers, capital)}
-              className="mt-4 inline-flex h-10 items-center gap-2 rounded-full bg-[#157cff] px-5 text-xs font-bold text-white shadow-lg shadow-blue-600/25 transition hover:bg-[#2898f1] disabled:opacity-50"
+              onClick={() => runOptimize(selectedTickers, capital, maxWeightPct, useAiViews)}
+              className="inline-flex h-10 items-center gap-2 rounded-full bg-[#157cff] px-5 text-xs font-bold text-white shadow-lg shadow-blue-600/25 transition hover:bg-[#2898f1] disabled:opacity-50"
             >
               {loading ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               <span>Tính Tỷ trọng Tối ưu</span>
@@ -587,12 +621,26 @@ export default function PortfolioTab({
                       </div>
                     </div>
                     <div>
-                      <div className="text-[10px] text-slate-400">Sharpe Ratio</div>
+                      <div className="text-[10px] text-slate-400">Sharpe / Sortino</div>
                       <div className="text-sm font-extrabold text-sky-400">
                         {card.alloc.sharpe.toFixed(2)}
+                        {card.alloc.sortino != null ? ` / ${card.alloc.sortino.toFixed(2)}` : ""}
                       </div>
                     </div>
                   </div>
+                  {card.alloc.cvar_95_vnd != null && (
+                    <div className="mt-2.5 flex items-center justify-between border-t border-slate-200/60 pt-2 font-mono text-[10.5px] text-slate-500 dark:border-white/[0.06] dark:text-slate-400">
+                      <span>
+                        CVaR 95%/ngày:{" "}
+                        <b className="text-rose-400">
+                          -{card.alloc.cvar_95_daily_pct?.toFixed(2)}% ({card.alloc.cvar_95_vnd.toLocaleString("en-US")} ₫)
+                        </b>
+                      </span>
+                      {card.alloc.max_drawdown_pct != null && (
+                        <span>MDD: {card.alloc.max_drawdown_pct.toFixed(1)}%</span>
+                      )}
+                    </div>
+                  )}
                 </button>
               );
             })}
@@ -800,7 +848,11 @@ export default function PortfolioTab({
                 </p>
               </div>
               <span className="font-mono text-xs text-slate-400">
-                Mẫu tính toán: {data.sessions_used} phiên gần nhất
+                Mẫu: {data.sessions_used} phiên •{" "}
+                {data.covariance_method || "Ledoit–Wolf"}
+                {data.shrinkage_delta != null ? ` (δ=${data.shrinkage_delta.toFixed(3)})` : ""} • Trần{" "}
+                {data.max_weight_pct ?? maxWeightPct}%
+                {data.use_ai_views ? " • Black–Litterman AI" : ""}
               </span>
             </div>
 
@@ -815,6 +867,7 @@ export default function PortfolioTab({
                       </th>
                     ))}
                     <th className="p-2 text-right">Giá hiện tại</th>
+                    <th className="p-2 text-right">Kỳ vọng năm</th>
                     <th className="p-2 text-right">Biến động năm</th>
                   </tr>
                 </thead>
@@ -841,6 +894,14 @@ export default function PortfolioTab({
                       })}
                       <td className="p-2 text-right text-slate-700 dark:text-slate-200">
                         {fmtPrice(asset.last_price, asset.last_price < 10)}
+                      </td>
+                      <td
+                        className={`p-2 text-right font-semibold ${
+                          asset.ann_return_pct >= 0 ? "text-emerald-400" : "text-rose-400"
+                        }`}
+                      >
+                        {asset.ann_return_pct >= 0 ? "+" : ""}
+                        {asset.ann_return_pct.toFixed(1)}%
                       </td>
                       <td className="p-2 text-right text-amber-400">
                         {asset.ann_vol_pct.toFixed(2)}%

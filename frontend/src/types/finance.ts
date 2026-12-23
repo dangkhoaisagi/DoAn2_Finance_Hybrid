@@ -29,6 +29,10 @@ export interface BenchmarkItem {
   bh_return_pct?: number | null;
   bh_sharpe?: number | null;
   bh_max_dd?: number | null;
+  picp_95?: number | null;
+  pinaw_95?: number | null;
+  dm_stat_vs_prophet?: number | null;
+  dm_pvalue_vs_prophet?: number | null;
 }
 
 export interface BenchmarksResponse {
@@ -39,7 +43,7 @@ export interface BenchmarksResponse {
 export interface LiveJobStatus {
   id: string;
   ticker: string;
-  status: "running" | "done" | "error";
+  status: "running" | "done" | "error" | "cancelled";
   progress: number;
   stage: string;
   elapsed: number;
@@ -69,6 +73,41 @@ export interface WalkForwardRow {
   DA_Mean: number | null;
 }
 
+export interface DieboldMarianoComparison {
+  baseline_model: string;
+  baseline_col: string;
+  n_obs: number;
+  dm_stat: number;
+  p_value: number;
+  significant_95: boolean;
+  significant_99: boolean;
+  significance_code: string;
+  candidate_better: boolean;
+  loss_reduction_pct: number;
+  conclusion: string;
+}
+
+export interface UncertaintyCalibrationReport {
+  method?: string;
+  conformal_q95?: number | null;
+  effective_q95_mean?: number | null;
+  nominal_pct: number;
+  picp_pct: number;
+  coverage_gap_pct: number;
+  mpiw: number;
+  pinaw_pct: number;
+  relative_width_pct: number;
+  covered_sessions: number;
+  total_sessions: number;
+  calibration_grade: string;
+}
+
+export interface StatisticalTestsReport {
+  candidate_model: string;
+  dm_comparisons: DieboldMarianoComparison[];
+  uncertainty_calibration: UncertaintyCalibrationReport;
+}
+
 export interface BenchmarkSummary {
   ticker: string;
   best_params: {
@@ -93,6 +132,7 @@ export interface BenchmarkSummary {
     };
   };
   walk_forward: WalkForwardRow[];
+  statistical_tests?: StatisticalTestsReport;
 }
 
 export interface PredictionRow {
@@ -205,12 +245,17 @@ export interface LiveForecastResponse {
   is_crypto: boolean;
   last_close: number;
   last_date: string;
+  feature_cols?: string[];
+  macro_features?: string[];
+  fast_cache_hit?: boolean;
+  inference_ms?: number;
   metrics: {
     RMSE: number;
     MAE: number;
     MAPE: number;
     DA: number;
   };
+  statistical_tests?: StatisticalTestsReport;
   ohlcv: OhlcvRow[];
   forecast: LiveForecastPoint[];
   prophet_trend: { date: string; trend: number }[];
@@ -577,6 +622,8 @@ export interface PriceAlertItem {
   note: string;
   is_active: boolean;
   created_at: string;
+  last_triggered_at?: string | null;
+  email_notified?: boolean;
 }
 
 export interface PortfolioWeightItem {
@@ -591,6 +638,11 @@ export interface PortfolioAllocation {
   expected_return_pct: number;
   volatility_pct: number;
   sharpe: number;
+  sortino?: number;
+  var_95_daily_pct?: number;
+  cvar_95_daily_pct?: number;
+  cvar_95_vnd?: number;
+  max_drawdown_pct?: number;
   weights: PortfolioWeightItem[];
 }
 
@@ -600,11 +652,20 @@ export interface PortfolioOptimizationResponse {
   capital: number;
   rf_rate_pct: number;
   sessions_used: number;
+  covariance_method?: string;
+  shrinkage_delta?: number;
+  optimizer?: string;
+  max_weight_pct?: number;
+  min_weight_pct?: number;
+  use_ai_views?: boolean;
+  usdvnd_rate?: number;
   assets: {
     ticker: string;
     name: string;
     last_price: number;
     ann_return_pct: number;
+    hist_return_pct?: number;
+    ai_view_pct?: number;
     ann_vol_pct: number;
   }[];
   correlation: number[][];

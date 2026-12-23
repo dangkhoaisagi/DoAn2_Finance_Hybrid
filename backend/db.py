@@ -507,9 +507,19 @@ def _init_sqlserver() -> bool:
                     Threshold      FLOAT NOT NULL,
                     Note           NVARCHAR(255) NULL,
                     IsActive       BIT NOT NULL DEFAULT 1,
-                    CreatedAt      DATETIME2 NOT NULL DEFAULT SYSDATETIME()
+                    CreatedAt      DATETIME2 NOT NULL DEFAULT SYSDATETIME(),
+                    LastTriggeredAt DATETIME2 NULL,
+                    LastEmailSentAt DATETIME2 NULL
                 );
             END
+            """,
+            """
+            IF COL_LENGTH('dbo.PriceAlerts', 'LastTriggeredAt') IS NULL
+            ALTER TABLE dbo.PriceAlerts ADD LastTriggeredAt DATETIME2 NULL;
+            """,
+            """
+            IF COL_LENGTH('dbo.PriceAlerts', 'LastEmailSentAt') IS NULL
+            ALTER TABLE dbo.PriceAlerts ADD LastEmailSentAt DATETIME2 NULL;
             """,
             """
             IF COL_LENGTH('dbo.Users', 'UserRole') IS NULL
@@ -864,6 +874,8 @@ def _init_sqlite_fallback():
             "ALTER TABLE Users ADD COLUMN AvatarUrl TEXT",
             "ALTER TABLE Users ADD COLUMN Phone TEXT",
             "ALTER TABLE Users ADD COLUMN Bio TEXT",
+            "ALTER TABLE PriceAlerts ADD COLUMN LastTriggeredAt TEXT",
+            "ALTER TABLE PriceAlerts ADD COLUMN LastEmailSentAt TEXT",
         ):
             try:
                 cur.execute(col_sql)
@@ -1139,10 +1151,13 @@ def update_user_profile(
 
     if avatar_url is not None:
         av_clean = avatar_url.strip()
-        if av_clean.startswith("data:"):
-            raise ValueError("CSDL SQL chỉ lưu đường dẫn URL của ảnh từ Cloud, không lưu nhị phân ảnh trực tiếp.")
-        if len(av_clean) > 495:
-            raise ValueError("Đường dẫn URL ảnh vượt quá độ dài cho phép.")
+        if av_clean:
+            if av_clean.startswith("data:"):
+                raise ValueError("CSDL SQL chỉ lưu đường dẫn URL của ảnh từ Cloud, không lưu nhị phân ảnh trực tiếp.")
+            if not av_clean.startswith(("https://", "http://", "/uploads/")):
+                raise ValueError("URL ảnh đại diện chỉ chấp nhận giao thức https://, http:// hoặc /uploads/.")
+            if len(av_clean) > 495:
+                raise ValueError("Đường dẫn URL ảnh vượt quá độ dài cho phép.")
     else:
         av_clean = None
 
@@ -1195,8 +1210,13 @@ def update_user_profile(
 
 def update_user_avatar_url(user_id: int, avatar_url: str, provider: str = "Cloud") -> dict:
     clean_url = avatar_url.strip()
-    if clean_url.startswith("data:"):
-        raise ValueError("SQL chỉ lưu URL từ Cloud Storage, không lưu chuỗi nhị phân ảnh.")
+    if clean_url:
+        if clean_url.startswith("data:"):
+            raise ValueError("SQL chỉ lưu URL từ Cloud Storage, không lưu chuỗi nhị phân ảnh.")
+        if not clean_url.startswith(("https://", "http://", "/uploads/")):
+            raise ValueError("URL ảnh đại diện không hợp lệ.")
+        if len(clean_url) > 495:
+            raise ValueError("Đường dẫn URL ảnh vượt quá độ dài cho phép.")
     conn, is_mssql = _connect()
     try:
         cur = conn.cursor()
@@ -1444,7 +1464,7 @@ def update_post(post_id: int, user: dict, title: str, content: str, sentiment: s
         row = cur.fetchone()
         if not row:
             raise ValueError("Không tìm thấy bài viết.")
-        if not user.get("is_admin") and row[0] is not None and int(row[0]) != int(user["id"]):
+        if not user.get("is_admin") and (row[0] is None or int(row[0]) != int(user["id"])):
             raise ValueError("Bạn chỉ có thể chỉnh sửa bài viết của chính mình.")
         cur.execute(
             "UPDATE CommunityPosts SET Title = ?, Content = ?, Sentiment = ? WHERE PostId = ?",
@@ -1465,7 +1485,7 @@ def delete_post(post_id: int, user: dict) -> bool:
         row = cur.fetchone()
         if not row:
             raise ValueError("Không tìm thấy bài viết.")
-        if not user.get("is_admin") and row[0] is not None and int(row[0]) != int(user["id"]):
+        if not user.get("is_admin") and (row[0] is None or int(row[0]) != int(user["id"])):
             raise ValueError("Bạn chỉ có thể xóa bài viết của chính mình.")
         cur.execute("DELETE FROM CommunityComments WHERE PostId = ?", (post_id,))
         cur.execute("DELETE FROM PostLikes WHERE PostId = ?", (post_id,))
@@ -1513,21 +1533,19 @@ def add_comment(post_id: int, user: dict | None, content: str, guest_name: str =
 
 
 def toggle_like(post_id: int, user: dict | None) -> dict:
+    if not user:
+        raise ValueError("Vui lòng đăng nhập để thả tim bài viết.")
     conn, is_mssql = _connect()
     try:
         cur = conn.cursor()
-        if user:
-            uid = user["id"]
-            cur.execute("SELECT 1 FROM PostLikes WHERE PostId = ? AND UserId = ?", (post_id, uid))
-            if cur.fetchone():
-                cur.execute("DELETE FROM PostLikes WHERE PostId = ? AND UserId = ?", (post_id, uid))
-                cur.execute("UPDATE CommunityPosts SET LikesCount = CASE WHEN LikesCount > 0 THEN LikesCount - 1 ELSE 0 END WHERE PostId = ?", (post_id,))
-                liked = False
-            else:
-                cur.execute("INSERT INTO PostLikes (PostId, UserId) VALUES (?, ?)", (post_id, uid))
-                cur.execute("UPDATE CommunityPosts SET LikesCount = LikesCount + 1 WHERE PostId = ?", (post_id,))
-                liked = True
+        uid = user["id"]
+        cur.execute("SELECT 1 FROM PostLikes WHERE PostId = ? AND UserId = ?", (post_id, uid))
+        if cur.fetchone():
+            cur.execute("DELETE FROM PostLikes WHERE PostId = ? AND UserId = ?", (post_id, uid))
+            cur.execute("UPDATE CommunityPosts SET LikesCount = CASE WHEN LikesCount > 0 THEN LikesCount - 1 ELSE 0 END WHERE PostId = ?", (post_id,))
+            liked = False
         else:
+            cur.execute("INSERT INTO PostLikes (PostId, UserId) VALUES (?, ?)", (post_id, uid))
             cur.execute("UPDATE CommunityPosts SET LikesCount = LikesCount + 1 WHERE PostId = ?", (post_id,))
             liked = True
         if not is_mssql:
@@ -1593,7 +1611,12 @@ def save_forecast_history(user_id: int | None, result_payload: dict) -> int | No
         ticker = str(result_payload.get("ticker", "")).upper()
         horizon = int(result_payload.get("horizon", len(fc)))
         years = int(result_payload.get("years", 5))
-        base_date = str(result_payload.get("last_date", ""))[:10]
+        raw_base = str(result_payload.get("last_date", "")).strip()[:10]
+        if len(raw_base) == 10 and "/" in raw_base:
+            parts_d = raw_base.split("/")
+            base_date = f"{parts_d[2]}-{parts_d[1]}-{parts_d[0]}" if len(parts_d) == 3 and len(parts_d[2]) == 4 else raw_base
+        else:
+            base_date = raw_base
         last_close = float(result_payload.get("last_close", 0.0))
         pred_final = float(fc[-1].get("mean", last_close))
         exp_ret = round(((pred_final - last_close) / max(1e-9, last_close)) * 100.0, 2)
@@ -1716,7 +1739,7 @@ def list_price_alerts(user_id: int | None = None) -> list[dict]:
         if user_id:
             cur.execute(
                 """
-                SELECT AlertId, UserId, Ticker, ConditionType, Threshold, Note, IsActive, CreatedAt
+                SELECT AlertId, UserId, Ticker, ConditionType, Threshold, Note, IsActive, CreatedAt, LastTriggeredAt, LastEmailSentAt
                 FROM PriceAlerts
                 WHERE UserId = ? OR UserId IS NULL
                 ORDER BY AlertId DESC
@@ -1726,7 +1749,7 @@ def list_price_alerts(user_id: int | None = None) -> list[dict]:
         else:
             cur.execute(
                 """
-                SELECT AlertId, UserId, Ticker, ConditionType, Threshold, Note, IsActive, CreatedAt
+                SELECT AlertId, UserId, Ticker, ConditionType, Threshold, Note, IsActive, CreatedAt, LastTriggeredAt, LastEmailSentAt
                 FROM PriceAlerts
                 WHERE UserId IS NULL
                 ORDER BY AlertId DESC
@@ -1743,8 +1766,69 @@ def list_price_alerts(user_id: int | None = None) -> list[dict]:
                 "note": r[5] or "",
                 "is_active": bool(r[6]),
                 "created_at": _format_rel_time(r[7]),
+                "last_triggered_at": _format_rel_time(r[8]) if r[8] else None,
+                "email_notified": bool(r[9]),
             })
         return items
+    finally:
+        conn.close()
+
+
+def list_active_user_alerts_with_emails() -> list[dict]:
+    """Lấy danh sách cảnh báo đang bật của người dùng kèm địa chỉ Gmail để giám sát gửi thông báo chủ động."""
+    conn, _ = _connect()
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            SELECT a.AlertId, a.UserId, a.Ticker, a.ConditionType, a.Threshold, a.Note, a.IsActive,
+                   a.LastEmailSentAt, u.Username, u.DisplayName, u.Email
+            FROM PriceAlerts a
+            INNER JOIN Users u ON a.UserId = u.UserId
+            WHERE a.IsActive = 1 AND (u.IsLocked = 0 OR u.IsLocked IS NULL)
+            """
+        )
+        now = _now_vn()
+        out = []
+        for r in cur.fetchall():
+            last_em_dt = _parse_db_dt(r[7]) if r[7] else None
+            cooldown_active = bool(last_em_dt is not None and (now - last_em_dt).total_seconds() < 6 * 3600)
+            out.append({
+                "id": int(r[0]),
+                "user_id": int(r[1]),
+                "ticker": r[2],
+                "condition_type": r[3],
+                "threshold": float(r[4]),
+                "note": r[5] or "",
+                "is_active": bool(r[6]),
+                "email_cooldown_active": cooldown_active,
+                "username": r[8] or "",
+                "display_name": r[9] or "",
+                "email": r[10] or "",
+            })
+        return out
+    finally:
+        conn.close()
+
+
+def mark_alert_triggered(alert_id: int, email_sent: bool = False) -> None:
+    conn, is_mssql = _connect()
+    try:
+        cur = conn.cursor()
+        now = _now_vn()
+        ts_val = now if is_mssql else now.isoformat()
+        if email_sent:
+            cur.execute(
+                "UPDATE PriceAlerts SET LastTriggeredAt = ?, LastEmailSentAt = ? WHERE AlertId = ?",
+                (ts_val, ts_val, int(alert_id)),
+            )
+        else:
+            cur.execute(
+                "UPDATE PriceAlerts SET LastTriggeredAt = ? WHERE AlertId = ?",
+                (ts_val, int(alert_id)),
+            )
+        if not is_mssql:
+            conn.commit()
     finally:
         conn.close()
 
@@ -1803,15 +1887,22 @@ def create_price_alert(
 
 
 def delete_price_alert(alert_id: int, user_id: int | None = None, is_admin: bool = False) -> bool:
+    if not is_admin and not user_id:
+        raise ValueError("Vui lòng đăng nhập để xóa cảnh báo của bạn.")
     conn, is_mssql = _connect()
     try:
         cur = conn.cursor()
-        if is_admin:
-            cur.execute("DELETE FROM PriceAlerts WHERE AlertId = ?", (alert_id,))
-        elif user_id:
-            cur.execute("DELETE FROM PriceAlerts WHERE AlertId = ? AND (UserId = ? OR UserId IS NULL)", (alert_id, user_id))
-        else:
-            cur.execute("DELETE FROM PriceAlerts WHERE AlertId = ? AND UserId IS NULL", (alert_id,))
+        cur.execute("SELECT UserId FROM PriceAlerts WHERE AlertId = ?", (alert_id,))
+        row = cur.fetchone()
+        if not row:
+            raise ValueError("Không tìm thấy cảnh báo này.")
+        owner_id = int(row[0]) if row[0] is not None else None
+        if not is_admin:
+            if owner_id is None:
+                raise ValueError("Cảnh báo mặc định của hệ thống chỉ Quản trị viên mới có quyền xóa.")
+            if owner_id != int(user_id):
+                raise ValueError("Bạn chỉ có thể xóa cảnh báo do chính mình tạo.")
+        cur.execute("DELETE FROM PriceAlerts WHERE AlertId = ?", (alert_id,))
         if not is_mssql:
             conn.commit()
     finally:
@@ -1936,6 +2027,75 @@ def send_gmail_otp(to_email: str, username: str, otp_code: str) -> tuple[bool, s
         return False, f"Lỗi kết nối Gmail SMTP: {exc}"
 
 
+def send_gmail_price_alert(
+    *,
+    to_email: str,
+    display_name: str,
+    ticker: str,
+    asset_name: str,
+    condition_label: str,
+    threshold_str: str,
+    current_str: str,
+    note: str = "",
+) -> tuple[bool, str]:
+    """Gửi email thông báo HTML chuyên nghiệp khi Cảnh báo giá & tín hiệu RSI của người dùng khớp ngưỡng."""
+    load_dotenv_files()
+    smtp_user = os.environ.get("SMTP_EMAIL", "").strip()
+    smtp_pwd = os.environ.get("SMTP_APP_PASSWORD", "").replace(" ", "").strip()
+    smtp_host = os.environ.get("SMTP_HOST", "smtp.gmail.com").strip() or "smtp.gmail.com"
+    smtp_port = int(os.environ.get("SMTP_PORT", "587"))
+
+    if not smtp_user or not smtp_pwd:
+        return False, "Chưa cấu hình SMTP_EMAIL / SMTP_APP_PASSWORD"
+
+    msg = MIMEMultipart("alternative")
+    msg["Subject"] = f"[FinQuant PRO] Cảnh báo khớp lệnh: {ticker} ({condition_label} {threshold_str})"
+    msg["From"] = f"FinQuant PRO Alerts <{smtp_user}>"
+    msg["To"] = to_email
+
+    note_block = (
+        f'<div style="margin-top:12px;padding:10px 14px;background:#0F172A;border-left:3px solid #38BDF8;color:#CBD5E1;font-size:13px;">'
+        f"Ghi chú của bạn: <b>{note}</b></div>"
+        if note
+        else ""
+    )
+    now_str = _now_vn().strftime("%H:%M:%S • %d/%m/%Y")
+    html = f"""
+    <div style="font-family:Inter,Arial,sans-serif;max-width:540px;margin:0 auto;background:#090C12;color:#F8FAFC;border-radius:16px;padding:28px;border:1px solid #1E293B;">
+      <div style="font-size:12px;font-weight:700;color:#10B981;letter-spacing:1.2px;">🔔 FINQUANT PRO • TÍN HIỆU CẢNH BÁO TỰ ĐỘNG</div>
+      <h2 style="margin:10px 0 6px;color:#FFFFFF;font-size:20px;">{ticker} — {asset_name} đã chạm ngưỡng!</h2>
+      <p style="color:#94A3B8;font-size:14px;line-height:1.6;">
+        Xin chào <b style="color:#FFFFFF;">{display_name}</b>, điều kiện canh giá tự động bạn thiết lập trên hệ thống <b>FinQuant PRO</b> vừa được kích hoạt lúc <b>{now_str}</b>.
+      </p>
+      <div style="margin:20px 0;padding:18px;background:#111622;border:1px solid #10B981;border-radius:12px;">
+        <div style="font-size:12px;color:#94A3B8;">Điều kiện kích hoạt</div>
+        <div style="margin-top:4px;font-family:monospace;font-size:18px;font-weight:800;color:#38BDF8;">
+          {condition_label} {threshold_str}
+        </div>
+        <div style="margin-top:10px;font-size:13px;color:#E2E8F0;">
+          Mức thị trường ghi nhận hiện tại: <b style="font-family:monospace;color:#10B981;font-size:16px;">{current_str}</b>
+        </div>
+        {note_block}
+      </div>
+      <p style="color:#64748B;font-size:11.5px;line-height:1.5;">
+        Hệ thống tạm nghỉ gửi lại email cho cùng điều kiện này trong 6 giờ tới để tránh làm phiền hộp thư của bạn.
+      </p>
+    </div>
+    """
+    msg.attach(MIMEText(html, "html", "utf-8"))
+
+    try:
+        with smtplib.SMTP(smtp_host, smtp_port, timeout=15) as server:
+            server.ehlo()
+            server.starttls()
+            server.ehlo()
+            server.login(smtp_user, smtp_pwd)
+            server.sendmail(smtp_user, [to_email], msg.as_string())
+        return True, f"Đã gửi cảnh báo tới {to_email}"
+    except Exception as exc:
+        return False, f"Lỗi SMTP: {exc}"
+
+
 def request_password_reset(identifier: str) -> dict:
     ident = identifier.strip().lower()
     if not ident:
@@ -2005,12 +2165,17 @@ def request_password_reset(identifier: str) -> dict:
     }
 
 
+_OTP_LOCK = threading.Lock()
+_OTP_FAILED_ATTEMPTS: dict[int, int] = {}
+_OTP_MAX_ATTEMPTS = 5
+
+
 def confirm_password_reset(identifier: str, otp_code: str, new_password: str) -> dict:
     ident = identifier.strip().lower()
     code = otp_code.strip()
     if len(new_password) < 6:
         raise ValueError("Mật khẩu mới phải từ 6 ký tự trở lên.")
-    if len(code) != 6:
+    if len(code) != 6 or not code.isdigit():
         raise ValueError("Mã xác thực OTP gồm đúng 6 chữ số.")
 
     conn, is_mssql = _connect()
@@ -2055,10 +2220,26 @@ def confirm_password_reset(identifier: str, otp_code: str, new_password: str) ->
         exp_val = r_row[2]
         exp_dt = _parse_db_dt(exp_val)
         if exp_dt is not None and exp_dt < _now_vn():
+            cur.execute("UPDATE PasswordResetCodes SET Used = 1 WHERE ResetId = ?", (rid,))
+            if not is_mssql:
+                conn.commit()
             raise ValueError("Mã OTP đã hết hạn (quá 10 phút). Vui lòng bấm gửi lại mã mới.")
         if not hmac.compare_digest(saved_code, code):
-            raise ValueError("Mã xác thực OTP không chính xác.")
+            with _OTP_LOCK:
+                fails = _OTP_FAILED_ATTEMPTS.get(rid, 0) + 1
+                _OTP_FAILED_ATTEMPTS[rid] = fails
+            if fails >= _OTP_MAX_ATTEMPTS:
+                cur.execute("UPDATE PasswordResetCodes SET Used = 1 WHERE ResetId = ?", (rid,))
+                if not is_mssql:
+                    conn.commit()
+                with _OTP_LOCK:
+                    _OTP_FAILED_ATTEMPTS.pop(rid, None)
+                raise ValueError("Bạn đã nhập sai OTP quá 5 lần. Mã này đã bị hủy, vui lòng gửi lại mã mới.")
+            remaining = _OTP_MAX_ATTEMPTS - fails
+            raise ValueError(f"Mã xác thực OTP không chính xác (còn {remaining} lần thử).")
 
+        with _OTP_LOCK:
+            _OTP_FAILED_ATTEMPTS.pop(rid, None)
         new_hash = _hash_password(new_password)
         cur.execute("UPDATE Users SET PasswordHash = ? WHERE UserId = ?", (new_hash, uid))
         cur.execute("UPDATE PasswordResetCodes SET Used = 1 WHERE ResetId = ?", (rid,))
@@ -2290,8 +2471,14 @@ def admin_update_user(actor: dict, target_user_id: int, action: str, value: str 
             desc = f"Cấp lại mật khẩu mới cho tài khoản '{t_uname}'"
         elif action == "update_email":
             clean_em = value.strip().lower()
+            if clean_em:
+                if "@" not in clean_em or "." not in clean_em.split("@")[-1]:
+                    raise ValueError("Địa chỉ Email không hợp lệ.")
+                cur.execute("SELECT UserId FROM Users WHERE LOWER(Email) = ? AND UserId <> ?", (clean_em, target_user_id))
+                if cur.fetchone():
+                    raise ValueError(f"Email '{clean_em}' đã được gắn với một tài khoản khác.")
             cur.execute("UPDATE Users SET Email = ? WHERE UserId = ?", (clean_em or None, target_user_id))
-            desc = f"Cập nhật email cho '{t_uname}' -> {clean_em}"
+            desc = f"Cập nhật email cho '{t_uname}' -> {clean_em or 'trống'}"
         else:
             raise ValueError(f"Hành động quản trị '{action}' không hợp lệ.")
 
@@ -2316,11 +2503,22 @@ def admin_delete_user(actor: dict, target_user_id: int) -> bool:
         if not row:
             raise ValueError("Tài khoản không tồn tại.")
         t_uname = row[0]
+        cur.execute(
+            """
+            UPDATE CommunityPosts
+            SET LikesCount = CASE WHEN LikesCount > 0 THEN LikesCount - 1 ELSE 0 END
+            WHERE PostId IN (SELECT PostId FROM PostLikes WHERE UserId = ?)
+            """,
+            (target_user_id,),
+        )
         cur.execute("DELETE FROM AuthSessions WHERE UserId = ?", (target_user_id,))
         cur.execute("DELETE FROM PostLikes WHERE UserId = ?", (target_user_id,))
         cur.execute("DELETE FROM PostBookmarks WHERE UserId = ?", (target_user_id,))
         cur.execute("DELETE FROM UserWatchlists WHERE UserId = ?", (target_user_id,))
+        cur.execute("DELETE FROM PriceAlerts WHERE UserId = ?", (target_user_id,))
         cur.execute("DELETE FROM PasswordResetCodes WHERE UserId = ?", (target_user_id,))
+        cur.execute("UPDATE ForecastHistory SET UserId = NULL WHERE UserId = ?", (target_user_id,))
+        cur.execute("UPDATE CommunityComments SET UserId = NULL WHERE UserId = ?", (target_user_id,))
         cur.execute("UPDATE CommunityPosts SET UserId = NULL WHERE UserId = ?", (target_user_id,))
         cur.execute("DELETE FROM Users WHERE UserId = ?", (target_user_id,))
         if not is_mssql:

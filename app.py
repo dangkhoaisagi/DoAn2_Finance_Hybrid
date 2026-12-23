@@ -1312,6 +1312,132 @@ def stream_text_words(text: str):
 # ==========================================================
 # 4. PIPELINE LIVE FORECAST (GIỮ NGUYÊN 100% LOGIC GỐC)
 # ==========================================================
+def _adjust_unadjusted_vn_splits(df: pd.DataFrame, symbol: str) -> pd.DataFrame:
+    """Tự động phát hiện và hồi tố các đợt chia tách/cổ tức cổ phiếu bị Yahoo Finance bỏ sót trên mã .VN."""
+    if not str(symbol).strip().upper().endswith(".VN") or len(df) < 5:
+        return df
+    out = df.copy().reset_index(drop=True)
+    closes = out["Close"].astype(float).values
+    opens = out["Open"].astype(float).values
+    # Duyệt ngược từ cuối về đầu để tích lũy hệ số chia tách chuẩn xác
+    for i in range(len(out) - 1, 0, -1):
+        c_prev, c_cur, o_cur = closes[i - 1], closes[i], opens[i]
+        if c_cur <= 0 or c_prev <= 0:
+            continue
+        drop_ratio = c_prev / c_cur
+        intraday_move = abs(c_cur - o_cur) / max(1e-9, o_cur) if o_cur > 0 else 0.0
+        # Sàn VN biên độ tối đa 15% (UPCoM); sụt qua đêm > 17% nhưng giao dịch trong phiên bình thường => chia tách chưa điều chỉnh
+        if drop_ratio > 1.20 and intraday_move < 0.15:
+            ref_post = o_cur if (o_cur > 0 and abs(c_prev / o_cur - drop_ratio) < 0.12) else c_cur
+            factor = round(c_prev / ref_post, 4)
+            if factor > 1.15:
+                for col in ("Open", "High", "Low", "Close"):
+                    out.loc[: i - 1, col] = out.loc[: i - 1, col] / factor
+                if "Volume" in out.columns:
+                    out.loc[: i - 1, "Volume"] = out.loc[: i - 1, "Volume"] * factor
+                closes = out["Close"].astype(float).values
+                opens = out["Open"].astype(float).values
+    return out
+
+
+def _calc_directional_accuracy(y_true, y_pred, y_prev) -> float:
+    actual_diff = np.asarray(y_true, dtype=float) - np.asarray(y_prev, dtype=float)
+    pred_diff = np.asarray(y_pred, dtype=float) - np.asarray(y_prev, dtype=float)
+    non_flat = np.abs(actual_diff) > 1e-9
+    if not np.any(non_flat):
+        return 50.0
+    return float(np.mean(np.sign(actual_diff[non_flat]) == np.sign(pred_diff[non_flat])) * 100.0)
+
+
+def _fit_predict_prophet_map_fallback(ds_train, y_train, ds_pred, cps: float = 0.05):
+    """Giải bài toán MAP của Stan Prophet bằng L-BFGS-B khi cmdstanpy gặp lỗi DLL trên Windows."""
+    from scipy.optimize import minimize
+
+    ds_tr = pd.to_datetime(pd.Series(ds_train)).reset_index(drop=True)
+    ds_pr = pd.to_datetime(pd.Series(ds_pred)).reset_index(drop=True)
+    y_arr = np.asarray(y_train, dtype=np.float64)
+    y_scale = float(np.max(np.abs(y_arr))) or 1.0
+    y_s = y_arr / y_scale
+
+    t0 = ds_tr.iloc[0]
+    t_span = float((ds_tr.iloc[-1] - t0).total_seconds()) or 86400.0
+    t_tr = (ds_tr - t0).dt.total_seconds().values.astype(np.float64) / t_span
+    t_pr = (ds_pr - t0).dt.total_seconds().values.astype(np.float64) / t_span
+
+    n_tr = len(t_tr)
+    n_cp = min(25, max(1, int(n_tr * 0.8) - 2))
+    cp_idx = np.linspace(1, max(1, int(n_tr * 0.8) - 1), n_cp, dtype=int)
+    s_cp = t_tr[cp_idx]
+    A_tr = (t_tr[:, None] >= s_cp[None, :]).astype(np.float64) * (t_tr[:, None] - s_cp[None, :])
+    A_pr = (t_pr[:, None] >= s_cp[None, :]).astype(np.float64) * (t_pr[:, None] - s_cp[None, :])
+
+    def _fourier(ds_s):
+        days = (ds_s - pd.Timestamp("1970-01-01")).dt.total_seconds().values / 86400.0
+        cols = []
+        for k_i in range(1, 11):
+            ang = 2.0 * np.pi * k_i * days / 365.25
+            cols.extend([np.sin(ang), np.cos(ang)])
+        for k_i in range(1, 4):
+            ang = 2.0 * np.pi * k_i * days / 7.0
+            cols.extend([np.sin(ang), np.cos(ang)])
+        return np.column_stack(cols)
+
+    X_tr = _fourier(ds_tr)
+    X_pr = _fourier(ds_pr)
+    n_seas = X_tr.shape[1]
+
+    k_init = float(y_s[-1] - y_s[0])
+    m_init = float(y_s[0])
+    p0 = np.zeros(2 + n_cp + n_seas, dtype=np.float64)
+    p0[0], p0[1] = k_init, m_init
+    sigma_obs = max(1e-3, float(np.std(np.diff(y_s))) if n_tr > 2 else 0.02)
+    eps = 1e-7
+
+    def _obj(params):
+        k_v = params[0]
+        m_v = params[1]
+        delta = params[2 : 2 + n_cp]
+        beta = params[2 + n_cp :]
+        pred = (k_v * t_tr + m_v) + A_tr @ delta + X_tr @ beta
+        err = pred - y_s
+        inv_s2 = 1.0 / (sigma_obs * sigma_obs)
+        abs_d = np.sqrt(delta * delta + eps * eps)
+        loss = (
+            0.5 * inv_s2 * float(np.dot(err, err))
+            + (1.0 / cps) * float(np.sum(abs_d))
+            + 0.005 * float(np.dot(beta, beta))
+        )
+        grad = np.empty_like(params)
+        ce = inv_s2 * err
+        grad[0] = float(np.dot(ce, t_tr))
+        grad[1] = float(np.sum(ce))
+        grad[2 : 2 + n_cp] = A_tr.T @ ce + (1.0 / cps) * (delta / abs_d)
+        grad[2 + n_cp :] = X_tr.T @ ce + 0.01 * beta
+        return loss, grad
+
+    res = minimize(_obj, p0, method="L-BFGS-B", jac=True, options={"maxiter": 250})
+    p_opt = res.x
+    trend_pr = ((p_opt[0] * t_pr + p_opt[1]) + A_pr @ p_opt[2 : 2 + n_cp]) * y_scale
+    yhat_pr = trend_pr + (X_pr @ p_opt[2 + n_cp :]) * y_scale
+    return pd.DataFrame({"ds": ds_pr, "trend": trend_pr, "yhat": yhat_pr})
+
+
+def _fit_predict_prophet_safe(ds_train, y_train, ds_pred, cps: float = 0.05):
+    try:
+        from prophet import Prophet
+
+        m = Prophet(
+            changepoint_prior_scale=cps,
+            yearly_seasonality=True,
+            weekly_seasonality=True,
+            daily_seasonality=False,
+        )
+        m.fit(pd.DataFrame({"ds": ds_train, "y": y_train}))
+        return m.predict(pd.DataFrame({"ds": ds_pred}))[["ds", "trend", "yhat"]]
+    except Exception:
+        return _fit_predict_prophet_map_fallback(ds_train, y_train, ds_pred, cps=cps)
+
+
 @st.cache_data(ttl=1800, show_spinner=False)
 def fetch_live(symbol, n_years):
     df = yf.download(symbol, period=f"{n_years}y", auto_adjust=True, progress=False)
@@ -1322,6 +1448,7 @@ def fetch_live(symbol, n_years):
     df = df[["Open", "High", "Low", "Close", "Volume"]].copy().reset_index()
     df.rename(columns={df.columns[0]: "Date"}, inplace=True)
     df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None)
+    df = _adjust_unadjusted_vn_splits(df, symbol)
 
     close = df["Close"]
     df["SMA_20"] = close.rolling(20).mean()
@@ -1372,26 +1499,14 @@ def train_live_stationary_hybrid(df, symbol, n_future, time_step=30):
     dates = df["Date"]
 
     p_step = np.zeros(n)
-    m_tr = Prophet(
-        changepoint_prior_scale=0.05,
-        yearly_seasonality=True,
-        weekly_seasonality=True,
-        daily_seasonality=False,
-    )
-    m_tr.fit(pd.DataFrame({"ds": dates.iloc[:train_size], "y": log_close[:train_size]}))
-    yhat_tr = m_tr.predict(pd.DataFrame({"ds": dates.iloc[:train_size]}))["yhat"].values
+    fc_tr = _fit_predict_prophet_safe(dates.iloc[:train_size], log_close[:train_size], dates.iloc[:train_size])
+    yhat_tr = fc_tr["yhat"].values
     p_step[:train_size] = np.diff(yhat_tr, prepend=yhat_tr[0])
 
     for b in range(train_size, n, 90):
         end_b = min(b + 90, n)
-        m_b = Prophet(
-            changepoint_prior_scale=0.05,
-            yearly_seasonality=True,
-            weekly_seasonality=True,
-            daily_seasonality=False,
-        )
-        m_b.fit(pd.DataFrame({"ds": dates.iloc[:b], "y": log_close[:b]}))
-        yhat_b = m_b.predict(pd.DataFrame({"ds": dates.iloc[b - 1:end_b]}))["yhat"].values
+        fc_b = _fit_predict_prophet_safe(dates.iloc[:b], log_close[:b], dates.iloc[b - 1:end_b])
+        yhat_b = fc_b["yhat"].values
         p_step[b:end_b] = np.diff(yhat_b)
 
     df["Res_Ret"] = df["Log_Ret"].values - p_step
@@ -1405,6 +1520,7 @@ def train_live_stationary_hybrid(df, symbol, n_future, time_step=30):
     y_tr = feat_sc[time_step:train_size, 0].astype(np.float32)
     X_te = np.array([feat_sc[i - time_step:i, :] for i in range(train_size, n)], dtype=np.float32)
 
+    val_frac = 0.15
     model = Sequential([
         Input(shape=(time_step, n_feats)),
         LSTM(48, return_sequences=True),
@@ -1415,7 +1531,7 @@ def train_live_stationary_hybrid(df, symbol, n_future, time_step=30):
     ])
     model.compile(optimizer="adam", loss=tf.keras.losses.Huber())
     es = EarlyStopping(monitor="val_loss", patience=3, restore_best_weights=True)
-    model.fit(X_tr, y_tr, validation_split=0.1, epochs=18, batch_size=32, callbacks=[es], verbose=0)
+    model.fit(X_tr, y_tr, validation_split=val_frac, epochs=18, batch_size=32, callbacks=[es], verbose=0)
 
     res_mean = float(scaler.mean_[0])
     res_scale = float(scaler.scale_[0])
@@ -1425,23 +1541,37 @@ def train_live_stationary_hybrid(df, symbol, n_future, time_step=30):
     y_true = df["Close"].iloc[train_size:n].values
     hyb_te = y_prev * np.exp(p_step[train_size:n] + res_te)
 
-    tr_pred_res = model.predict(X_tr, verbose=0).flatten() * res_scale + res_mean
-    aleatoric_std = float(np.std(df["Res_Ret"].iloc[time_step:train_size].values - tr_pred_res))
+    # Split Conformal Calibration trên phần đuôi Validation (15% cuối của X_tr, Zero Test Leakage)
+    from backend.services.quant_stats import compute_causal_local_volatility, compute_split_conformal_q95
 
-    m_full = Prophet(
-        changepoint_prior_scale=0.05,
-        yearly_seasonality=True,
-        weekly_seasonality=True,
-        daily_seasonality=False,
+    tr_pred_res = model.predict(X_tr, verbose=0).flatten() * res_scale + res_mean
+    tr_res_true = df["Res_Ret"].iloc[time_step:train_size].values
+    n_tr_seq = len(X_tr)
+    cal_len = max(10, min(n_tr_seq // 2, int(round(n_tr_seq * val_frac))))
+    proper_tr_err = tr_res_true[:-cal_len] - tr_pred_res[:-cal_len] if n_tr_seq > cal_len + 10 else (tr_res_true - tr_pred_res)
+    aleatoric_std = float(np.std(proper_tr_err))
+    local_ale_all = compute_causal_local_volatility(
+        df["Log_Ret"].values, train_end=train_size, base_aleatoric_std=aleatoric_std
     )
-    m_full.fit(pd.DataFrame({"ds": dates, "y": log_close}))
+    cal_df_start = train_size - cal_len
+    inp_cal_tf = tf.convert_to_tensor(X_tr[-cal_len:], dtype=tf.float32)
+    mc_cal = np.stack([model(inp_cal_tf, training=True).numpy().flatten() * res_scale + res_mean for _ in range(20)], axis=0)
+    total_cal_std = np.sqrt(np.std(mc_cal, axis=0) ** 2 + local_ale_all[cal_df_start:train_size] ** 2)
+    conformal_q95 = compute_split_conformal_q95(np.abs(tr_res_true[-cal_len:] - tr_pred_res[-cal_len:]), total_cal_std, alpha=0.05)
+    terminal_ale_std = float(local_ale_all[-1]) if len(local_ale_all) > 0 else aleatoric_std
+    sim_noise_std = terminal_ale_std * float(np.clip(conformal_q95 / 1.96, 0.90, 1.85))
+
     start_next = dates.iloc[-1] + pd.Timedelta(days=1)
     if is_crypto_ticker(symbol):
         f_dates = pd.date_range(start=start_next, periods=n_future, freq="D")
     else:
         f_dates = pd.bdate_range(start=start_next, periods=n_future)
 
-    fc_full = m_full.predict(pd.DataFrame({"ds": pd.concat([dates, pd.Series(f_dates)], ignore_index=True)}))
+    fc_full = _fit_predict_prophet_safe(
+        dates,
+        log_close,
+        pd.concat([dates, pd.Series(f_dates)], ignore_index=True),
+    )
     p_step_future = np.diff(fc_full["yhat"].values[n - 1:])
 
     n_mc = 50
@@ -1463,7 +1593,7 @@ def train_live_stationary_hybrid(df, symbol, n_future, time_step=30):
         inp = tf.convert_to_tensor(win_batch, dtype=tf.float32)
         nxt_res_sc = model(inp, training=True).numpy().flatten()
         nxt_res = nxt_res_sc * res_scale + res_mean
-        noise = rng.normal(0.0, aleatoric_std, size=n_mc)
+        noise = rng.normal(0.0, sim_noise_std, size=n_mc)
 
         nxt_res_sim = nxt_res + noise
         nxt_log_ret = float(p_step_future[step_idx]) + nxt_res_sim
@@ -1514,7 +1644,7 @@ def train_live_stationary_hybrid(df, symbol, n_future, time_step=30):
         "RMSE": float(np.sqrt(mean_squared_error(y_true, hyb_te))),
         "MAE": float(mean_absolute_error(y_true, hyb_te)),
         "MAPE": float(np.mean(np.abs((y_true - hyb_te) / (np.abs(y_true) + 1e-9))) * 100),
-        "DA": float(np.mean(np.sign(y_true - y_prev) == np.sign(hyb_te - y_prev)) * 100),
+        "DA": _calc_directional_accuracy(y_true, hyb_te, y_prev),
     }
     return fc_full[["ds", "trend"]], f_dates, f_mean, f_low, f_high, metrics
 

@@ -38,7 +38,7 @@ export default function AuthModal({
 }: {
   open: boolean;
   onClose: () => void;
-  onSuccess: (token: string, user: AuthUser) => void;
+  onSuccess: (token: string, user: AuthUser, remember?: boolean) => void;
   dbStatus?: DbStatus | null;
 }) {
   const [view, setView] = useState<AuthView>("login");
@@ -136,7 +136,7 @@ export default function AuthModal({
       if (!res.ok || !data.token || !data.user) {
         throw new Error(data.error || "Thông tin xác thực chưa chính xác.");
       }
-      onSuccess(data.token, data.user);
+      onSuccess(data.token, data.user, view === "login" ? rememberMe : true);
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Không thể kết nối máy chủ.");
@@ -240,7 +240,7 @@ export default function AuthModal({
       if (!res.ok || !data.token || !data.user) {
         throw new Error(data.error || "Không đặt lại được mật khẩu.");
       }
-      onSuccess(data.token, data.user);
+      onSuccess(data.token, data.user, view === "login" ? rememberMe : true);
       onClose();
     } catch (err: unknown) {
       setError(err instanceof Error ? err.message : "Lỗi kết nối máy chủ.");
