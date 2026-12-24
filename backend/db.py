@@ -51,6 +51,40 @@ _DB_STATE = {
     "note": "",
 }
 
+_AZURE_WAKE_ERROR_TOKENS = (
+    "40613",
+    "40197",
+    "40501",
+    "49918",
+    "10928",
+    "10929",
+    "258",
+    "HYT00",
+    "Timeout",
+    "not currently available",
+)
+_AZURE_WAKE_BACKOFF_SECS: tuple[float, ...] = (6.0, 8.0, 10.0, 12.0, 14.0)
+_AZURE_RUNTIME_WAKE_BACKOFF_SECS: tuple[float, ...] = (5.0, 8.0, 12.0)
+
+
+def _is_transient_azure_wake_error(err_text: str) -> bool:
+    low = (err_text or "").lower()
+    return any(tok.lower() in low for tok in _AZURE_WAKE_ERROR_TOKENS)
+
+
+def _format_sqlserver_error(raw_err: str) -> str:
+    txt = re.sub(r"\s+", " ", str(raw_err or "")).strip()
+    low = txt.lower()
+    if "40613" in txt or "not currently available" in low:
+        return "Azure SQL đang ngủ đông/tạm dừng (Error 40613 — chờ đánh thức hoặc kiểm tra trên Azure Portal)"
+    if "40615" in txt or "not allowed to access the server" in low:
+        return "Firewall Azure SQL đang chặn IP hiện tại (Error 40615 — cần mở IP trên Azure Portal)"
+    if "18456" in txt or "login failed" in low:
+        return "Sai tài khoản hoặc mật khẩu SQL Server (Error 18456)"
+    if "11001" in txt or "no such host" in low:
+        return "Không kết nối được tới máy chủ SQL Server / mất mạng (Error 11001)"
+    return txt[:280]
+
 AVATAR_PALETTE = [
     "from-[#05e6fd] to-[#157cff]",
     "from-emerald-600 to-teal-500",
@@ -309,18 +343,18 @@ def _init_sqlserver() -> bool:
             continue
         try:
             if srv == "azure-conn-str" or _is_azure_server(srv):
-                # Azure SQL: kết nối thẳng tới Database đích (có thử lại nếu Serverless đang đánh thức)
+                # Azure SQL: kết nối thẳng tới Database đích (chờ đánh thức Serverless theo backoff lũy tiến)
                 is_azure = True
                 cand_cs = _build_sqlserver_conn_str(srv, db_target, driver)
-                for attempt in range(3):
+                delays = _AZURE_WAKE_BACKOFF_SECS
+                for attempt in range(len(delays) + 1):
                     try:
                         with pyodbc.connect(cand_cs, autocommit=True, timeout=60) as tconn:
                             tconn.cursor().execute("SELECT 1")
                         break
                     except Exception as wake_err:
-                        err_s = str(wake_err)
-                        if attempt < 2 and any(k in err_s for k in ("40613", "258", "HYT00", "Timeout")):
-                            time.sleep(5)
+                        if attempt < len(delays) and _is_transient_azure_wake_error(str(wake_err)):
+                            time.sleep(delays[attempt])
                             continue
                         raise
                 chosen_server = srv.replace("tcp:", "").split(",")[0]
@@ -341,7 +375,7 @@ def _init_sqlserver() -> bool:
             last_err = str(exc)
 
     if not chosen_server:
-        _DB_STATE["note"] = f"Không kết nối được SQL Server ({last_err[:140]})"
+        _DB_STATE["note"] = f"Không kết nối được SQL Server ({_format_sqlserver_error(last_err)})"
         return False
 
     conn_timeout = 60 if is_azure else 5
@@ -976,8 +1010,17 @@ def _connect():
     if _DB_STATE["engine"] == "sqlserver":
         import pyodbc
 
-        t_out = 45 if _DB_STATE.get("is_azure") else 5
-        return pyodbc.connect(_DB_STATE["conn_str"], autocommit=True, timeout=t_out), True
+        is_az = bool(_DB_STATE.get("is_azure"))
+        t_out = 60 if is_az else 5
+        delays = _AZURE_RUNTIME_WAKE_BACKOFF_SECS if is_az else ()
+        for attempt in range(len(delays) + 1):
+            try:
+                return pyodbc.connect(_DB_STATE["conn_str"], autocommit=True, timeout=t_out), True
+            except Exception as exc:
+                if is_az and attempt < len(delays) and _is_transient_azure_wake_error(str(exc)):
+                    time.sleep(delays[attempt])
+                    continue
+                raise
     conn = sqlite3.connect(SQLITE_FALLBACK_PATH)
     return conn, False
 
@@ -992,6 +1035,39 @@ def get_db_status() -> dict:
         "driver": _DB_STATE["driver"],
         "label": _DB_STATE["note"],
     }
+
+
+def reconnect_sqlserver() -> dict:
+    """Thử đánh thức và kết nối lại SQL Server / Azure SQL mà không cần khởi động lại backend."""
+    with _INIT_LOCK:
+        if _DB_STATE["initialized"] and _DB_STATE["engine"] == "sqlserver" and _DB_STATE.get("conn_str"):
+            try:
+                import pyodbc
+
+                with pyodbc.connect(_DB_STATE["conn_str"], autocommit=True, timeout=10) as tconn:
+                    tconn.cursor().execute("SELECT 1")
+                return {
+                    "engine": _DB_STATE["engine"],
+                    "is_sqlserver": True,
+                    "server": _DB_STATE["server"],
+                    "database": _DB_STATE["database"],
+                    "driver": _DB_STATE["driver"],
+                    "label": _DB_STATE["note"],
+                }
+            except Exception:
+                pass
+
+        if not _init_sqlserver():
+            _init_sqlite_fallback()
+
+        return {
+            "engine": _DB_STATE["engine"],
+            "is_sqlserver": _DB_STATE["engine"] == "sqlserver",
+            "server": _DB_STATE["server"],
+            "database": _DB_STATE["database"],
+            "driver": _DB_STATE["driver"],
+            "label": _DB_STATE["note"],
+        }
 
 
 def register_user(username: str, display_name: str, password: str, email: str = "", role_title: str = "") -> dict:

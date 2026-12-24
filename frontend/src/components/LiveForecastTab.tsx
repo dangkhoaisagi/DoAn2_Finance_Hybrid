@@ -24,7 +24,7 @@ import {
 import { LiveForecastChart, fmtPrice } from "@/components/FinancialCharts";
 import { StatisticalValidationCard } from "@/components/BenchmarkOverview";
 
-const QUICK_LIVE_TICKERS = ["VNM.VN", "HPG.VN", "SSI.VN", "AAPL", "GC=F", "BTC-USD"];
+const QUICK_LIVE_TICKERS = ["VNINDEX", "VNM.VN", "HPG.VN", "VN30F1M", "GC=F", "BTC-USD", "ETH-USD", "AAPL"];
 
 export default function LiveForecastTab({
   liveTicker,
@@ -104,7 +104,13 @@ export default function LiveForecastTab({
                 <Zap className="h-3.5 w-3.5" /> Động cơ Đa biến: 7 Kỹ thuật + Vĩ mô &amp; Fast Cache (&lt;1s)
               </span>
               <span className="rounded-full border border-slate-200 bg-slate-100 px-3 py-1 font-mono text-[11px] font-bold uppercase text-slate-600 dark:border-white/[0.08] dark:bg-obsidian-800 dark:text-slate-300">
-                {liveTicker.endsWith("-USD") ? "CRYPTO 24/7 LIÊN TỤC" : "NGÀY LÀM VIỆC MON–FRI"}
+                {/^(?:VN(?:30|100)F|F1M|F2M|F1Q|F2Q)/i.test(liveTicker.trim())
+                  ? "PHÁI SINH HNX · BASIS & ĐÁO HẠN"
+                  : /^(?:VNINDEX|VN30)$/i.test(liveTicker.trim())
+                    ? "CHỈ SỐ SÀN HOSE · SSI & VNDIRECT"
+                    : liveTicker.trim().toUpperCase().endsWith("-USD")
+                      ? "CRYPTO 24/7 · PARKINSON & BTC LEAD"
+                      : "NGÀY LÀM VIỆC MON–FRI"}
               </span>
             </div>
             <h1 className="text-3xl font-extrabold tracking-tight text-slate-900 dark:text-white sm:text-4xl">
@@ -369,6 +375,14 @@ export default function LiveForecastTab({
                 {liveResult.inference_ms != null ? `${liveResult.inference_ms} ms` : "< 1 giây"} (nạp trọng số đã lưu)
               </span>
             )}
+            {liveResult.domain_features && liveResult.domain_features.length > 0 && (
+              <span className="inline-flex items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/12 px-3 py-1 font-mono font-bold text-amber-500 dark:text-amber-400">
+                {liveResult.asset_class === "derivatives"
+                  ? "Đặc trưng Phái sinh: "
+                  : "Vi cấu trúc Crypto: "}
+                {liveResult.domain_features.join(" + ")}
+              </span>
+            )}
             {liveResult.macro_features && liveResult.macro_features.length > 0 && (
               <span className="inline-flex items-center gap-1.5 rounded-full border border-sky-500/35 bg-sky-500/12 px-3 py-1 font-mono font-bold text-sky-500">
                 Vĩ mô ngoại sinh: {liveResult.macro_features.join(" + ")}
@@ -429,6 +443,95 @@ export default function LiveForecastTab({
               ));
             })()}
           </div>
+
+          {liveResult.derivatives_analytics && (() => {
+            const da = liveResult.derivatives_analytics;
+            const toneCls =
+              da.action === "LONG"
+                ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-600 dark:text-emerald-400"
+                : da.action === "SHORT"
+                  ? "border-rose-500/40 bg-rose-500/12 text-rose-600 dark:text-rose-400"
+                  : "border-amber-500/40 bg-amber-500/12 text-amber-600 dark:text-amber-400";
+            return (
+              <div className="luxury-card rounded-3xl border border-amber-500/30 bg-white p-5 shadow-sm dark:bg-obsidian-900 sm:p-6">
+                <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-base font-bold text-slate-900 dark:text-white">
+                        Chiến lược Phái sinh 2 chiều — {da.contract_code} ({da.alias})
+                      </h3>
+                      <span className="rounded-md bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-600 dark:bg-obsidian-800 dark:text-slate-300">
+                        Đáo hạn {da.expiry_date} · còn {da.sessions_to_expiry} phiên
+                      </span>
+                    </div>
+                    <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                      Định giá lý thuyết Cost-of-Carry (Fair Value) &amp; Quản trị ký quỹ 17% chuẩn HNX / VSD
+                    </p>
+                  </div>
+                  <span className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 font-mono text-xs font-extrabold ${toneCls}`}>
+                    {da.action_label}
+                  </span>
+                </div>
+
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-white/[0.07] dark:bg-obsidian-850/70">
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      VN30 Spot &amp; Basis
+                    </div>
+                    <div className="mt-1 font-mono text-lg font-extrabold text-slate-900 dark:text-white">
+                      {fmtPrice(da.vn30_spot, false)}
+                    </div>
+                    <div className={`mt-0.5 font-mono text-[11.5px] font-bold ${da.basis_points >= 0 ? "text-emerald-500" : "text-amber-500"}`}>
+                      Basis: {da.basis_points >= 0 ? "+" : ""}
+                      {da.basis_points.toFixed(2)} đ ({da.basis_pct >= 0 ? "+" : ""}
+                      {da.basis_pct.toFixed(2)}%)
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-white/[0.07] dark:bg-obsidian-850/70">
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      Fair Value (Cost-of-Carry)
+                    </div>
+                    <div className="mt-1 font-mono text-lg font-extrabold text-sky-600 dark:text-sky-400">
+                      {fmtPrice(da.fair_value, false)}
+                    </div>
+                    <div className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Lệch {da.mispricing_points >= 0 ? "+" : ""}
+                      {da.mispricing_points.toFixed(2)} đ · {da.valuation_status}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-white/[0.07] dark:bg-obsidian-850/70">
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      Chốt lời / Cắt lỗ (CI 95%)
+                    </div>
+                    <div className="mt-1 font-mono text-sm font-extrabold text-emerald-500">
+                      TP: {fmtPrice(da.take_profit_price, false)}
+                    </div>
+                    <div className="mt-0.5 font-mono text-sm font-extrabold text-rose-500">
+                      SL: {fmtPrice(da.stop_loss_price, false)}
+                    </div>
+                  </div>
+
+                  <div className="rounded-2xl border border-slate-200/80 bg-slate-50/80 p-3.5 dark:border-white/[0.07] dark:bg-obsidian-850/70">
+                    <div className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+                      Ký quỹ (17%) &amp; Lãi/Lỗ dự kiến / 1 HĐ
+                    </div>
+                    <div className="mt-1 font-mono text-base font-extrabold text-slate-900 dark:text-white">
+                      {da.est_margin_per_contract_vnd.toLocaleString("en-US")} đ
+                    </div>
+                    <div className="mt-0.5 font-mono text-[11.5px] font-bold text-amber-500 dark:text-amber-400">
+                      Kỳ vọng: {da.expected_pnl_per_contract_vnd.toLocaleString("en-US")} đ (ROI {da.expected_margin_roi_pct.toFixed(1)}%)
+                    </div>
+                  </div>
+                </div>
+
+                <p className="mt-3 text-[11px] text-slate-500 dark:text-slate-400">
+                  * Lưu ý học thuật: Tín hiệu được tính trên khung nến Ngày (1D), nhân hệ số HNX 100,000đ/điểm; với đòn bẩy ~5.9x, kết quả chỉ mang tính định hướng xu hướng qua ngày &amp; quản trị rủi ro ký quỹ, không thay thế giao dịch lướt sóng Intraday (1m/5m).
+                </p>
+              </div>
+            );
+          })()}
 
           <div className="luxury-card rounded-3xl border border-slate-200/90 bg-white p-6 shadow-sm dark:border-white/[0.08] dark:bg-obsidian-900">
             <div className="mb-4">

@@ -1,10 +1,16 @@
 # Dockerfile triển khai FinQuant PRO Backend (Python + Microsoft ODBC 18 cho Azure SQL)
-# Tương thích trực tiếp với Render, Railway, Azure App Service / Container Apps
+# Tương thích trực tiếp với Hugging Face Spaces (Docker, port 7860, uid=1000), Docker Compose (port 8000), Render, Railway, Azure
 FROM python:3.11-slim-bookworm
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
-    ACCEPT_EULA=Y
+    ACCEPT_EULA=Y \
+    TF_CPP_MIN_LOG_LEVEL=2 \
+    TF_ENABLE_ONEDNN_OPTS=0 \
+    HOME=/home/user
+
+# Tạo user không phải root chuẩn bảo mật & yêu cầu của Hugging Face Spaces (uid=1000)
+RUN useradd -m -u 1000 user
 
 WORKDIR /app
 
@@ -16,14 +22,22 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && apt-get update && ACCEPT_EULA=Y apt-get install -y --no-install-recommends msodbcsql18 \
     && rm -rf /var/lib/apt/lists/*
 
+# Dùng tensorflow-cpu trong container Linux để giảm ~450 MB image và build nhanh hơn
 COPY requirements.txt /app/requirements.txt
-RUN pip install --no-cache-dir --upgrade pip && \
-    pip install --no-cache-dir -r /app/requirements.txt
+RUN sed 's/^tensorflow>/tensorflow-cpu>/' /app/requirements.txt > /tmp/requirements.docker.txt && \
+    pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r /tmp/requirements.docker.txt && \
+    rm -f /tmp/requirements.docker.txt
 
-COPY artifacts /app/artifacts
-COPY backend /app/backend
-COPY app.py /app/app.py
+COPY --chown=user:user artifacts /app/artifacts
+COPY --chown=user:user backend /app/backend
+COPY --chown=user:user app.py /app/app.py
 
-EXPOSE 8000
+RUN mkdir -p /app/artifacts/live_models /app/backend/cloud_uploads && \
+    chown -R user:user /app
 
-CMD ["sh", "-c", "uvicorn backend.server:app --host 0.0.0.0 --port ${PORT:-8000}"]
+USER user
+
+EXPOSE 7860 8000
+
+CMD ["sh", "-c", "uvicorn backend.server:app --host 0.0.0.0 --port ${PORT:-7860}"]

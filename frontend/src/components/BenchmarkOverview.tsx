@@ -126,6 +126,9 @@ export function AssetStrip({
 
             <div className="mt-3 flex items-end justify-between gap-2">
               <div>
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">
+                  {it.test_end_date ? `Giá chốt tập Test (${it.test_end_date})` : "Giá chốt tập Test 20%"}
+                </div>
                 <div className="font-mono text-lg font-bold leading-tight text-slate-900 dark:text-white">
                   {it.last_close != null ? fmtPrice(it.last_close, isFx) : fmtPrice(it.rmse, isFx)}
                 </div>
@@ -767,6 +770,7 @@ export function MultiAssetOverview({
               <th className="px-3 py-3">Hạng</th>
               <th className="px-3 py-3">Tài sản</th>
               <th className="px-3 py-3 text-right">RMSE</th>
+              <th className="px-3 py-3 text-right">MAE</th>
               <th className="px-3 py-3 text-right">MAPE</th>
               <th className="px-3 py-3 text-right">DA (%)</th>
               <th className="px-3 py-3 text-right">Giảm sai số vs Prophet</th>
@@ -804,6 +808,7 @@ export function MultiAssetOverview({
                     </div>
                   </td>
                   <td className="px-3 py-3 text-right">{fmtPrice(it.rmse, isFx)}</td>
+                  <td className="px-3 py-3 text-right">{it.mae != null ? fmtPrice(it.mae, isFx) : "—"}</td>
                   <td className={`px-3 py-3 text-right ${cell(it.folder, bestMape)}`}>{it.mape?.toFixed(2)}%</td>
                   <td className={`px-3 py-3 text-right ${cell(it.folder, bestDa)}`}>
                     {it.da != null ? `${it.da.toFixed(2)}%` : "—"}

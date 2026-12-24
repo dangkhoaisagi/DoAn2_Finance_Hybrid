@@ -5,6 +5,7 @@ export interface BenchmarkItem {
   category: string;
   macro_features: string[];
   last_close?: number | null;
+  test_end_date?: string | null;
   live_change_pct?: number | null;
   live_date?: string;
   pred_t1?: number | null;
@@ -238,15 +239,44 @@ export interface LiveForecastPoint {
   ci_upper: number;
 }
 
+export interface DerivativesAnalytics {
+  contract_code: string;
+  alias: string;
+  underlying: string;
+  futures_price: number;
+  vn30_spot: number;
+  basis_points: number;
+  basis_pct: number;
+  fair_value: number;
+  mispricing_points: number;
+  valuation_status: string;
+  expiry_date: string;
+  sessions_to_expiry: number;
+  action: "LONG" | "SHORT" | "NEUTRAL" | string;
+  action_label: string;
+  delta_t1_points: number;
+  delta_horizon_points: number;
+  take_profit_price: number;
+  stop_loss_price: number;
+  multiplier_vnd: number;
+  margin_ratio_pct: number;
+  est_margin_per_contract_vnd: number;
+  expected_pnl_per_contract_vnd: number;
+  expected_margin_roi_pct: number;
+}
+
 export interface LiveForecastResponse {
   ticker: string;
   years: number;
   horizon: number;
   is_crypto: boolean;
+  asset_class?: "derivatives" | "crypto" | "forex" | "commodity" | "equity";
   last_close: number;
   last_date: string;
   feature_cols?: string[];
+  domain_features?: string[];
   macro_features?: string[];
+  derivatives_analytics?: DerivativesAnalytics | null;
   fast_cache_hit?: boolean;
   inference_ms?: number;
   metrics: {

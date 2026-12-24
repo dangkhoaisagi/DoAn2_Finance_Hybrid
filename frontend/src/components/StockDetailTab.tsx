@@ -332,6 +332,7 @@ export default function StockDetailTab({
   const high52 = stock.high_52w ?? highDay * 1.18;
   const rsi = stock.rsi14 ?? 52;
   const aboveMa20 = stock.price >= (stock.sma20 ?? stock.price);
+  const aboveEma50 = stock.price >= (stock.ema50 ?? stock.price);
 
   return (
     <div className="space-y-4">
@@ -689,8 +690,27 @@ export default function StockDetailTab({
                   1. Cấu trúc Xu hướng MA
                 </div>
                 <p className="mt-1 leading-relaxed text-slate-500 dark:text-slate-400">
-                  Giá {aboveMa20 ? "giữ vững trên" : "đang kiểm định dưới"} SMA20 (
-                  {fmtPrice(stock.sma20, isSmall)}) và EMA50 ({fmtPrice(stock.ema50, isSmall)}).
+                  {aboveMa20 && aboveEma50 ? (
+                    <>
+                      Giá giữ vững trên cả SMA20 ({fmtPrice(stock.sma20, isSmall)}) và EMA50 (
+                      {fmtPrice(stock.ema50, isSmall)}).
+                    </>
+                  ) : !aboveMa20 && !aboveEma50 ? (
+                    <>
+                      Giá đang điều chỉnh dưới cả SMA20 ({fmtPrice(stock.sma20, isSmall)}) và EMA50 (
+                      {fmtPrice(stock.ema50, isSmall)}).
+                    </>
+                  ) : aboveMa20 ? (
+                    <>
+                      Giá nằm trên SMA20 ({fmtPrice(stock.sma20, isSmall)}) nhưng vẫn dưới ngưỡng
+                      EMA50 ({fmtPrice(stock.ema50, isSmall)}).
+                    </>
+                  ) : (
+                    <>
+                      Giá lùi dưới SMA20 ({fmtPrice(stock.sma20, isSmall)}) nhưng vẫn giữ trên nền
+                      EMA50 ({fmtPrice(stock.ema50, isSmall)}).
+                    </>
+                  )}
                 </p>
               </div>
 

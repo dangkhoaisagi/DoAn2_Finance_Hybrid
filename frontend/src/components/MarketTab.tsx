@@ -28,6 +28,11 @@ import {
 } from "@/types/finance";
 import { fmtPrice } from "@/components/FinancialCharts";
 import {
+  getMarketSessionInfo,
+  MarketSessionInfo,
+  subViewToSessionScope,
+} from "@/lib/marketSession";
+import {
   CommoditiesSubPage,
   CryptoSubPage,
   DerivativesSubPage,
@@ -660,7 +665,7 @@ export default function MarketTab({
   const [activeNewsModal, setActiveNewsModal] = useState<HotMarketNewsItem | null>(null);
 
   const [subView, setSubView] = useState<SubView>("all");
-  const [selectedCardId, setSelectedCardId] = useState<string>("VN30");
+  const [selectedCardId, setSelectedCardId] = useState<string>("VNINDEX");
   const [heatMode, setHeatMode] = useState<"cap" | "val">("cap");
 
   // Chuyên trang Bảng cổ phiếu 3 sàn chuẩn FireAnt (/thi-truong/co-phieu)
@@ -1019,6 +1024,18 @@ export default function MarketTab({
     return data.stocks.find((s) => s.ticker === quickStock.ticker) || quickStock;
   }, [quickStock, data]);
 
+  const [sessionNow, setSessionNow] = useState<Date | null>(null);
+  useEffect(() => {
+    setSessionNow(new Date());
+    const id = setInterval(() => setSessionNow(new Date()), 15000);
+    return () => clearInterval(id);
+  }, []);
+
+  const sessionInfo: MarketSessionInfo | null = useMemo(() => {
+    if (!sessionNow) return null;
+    return getMarketSessionInfo(sessionNow, subViewToSessionScope(subView));
+  }, [sessionNow, subView]);
+
   if (loading || !data) {
     return (
       <div className="flex h-80 items-center justify-center rounded-2xl border border-slate-200 bg-white/90 dark:border-white/[0.08] dark:bg-obsidian-900/90">
@@ -1104,6 +1121,8 @@ export default function MarketTab({
   };
 
   const curHdr = headerMeta[subView];
+  const updatedHmMatch = (data.updated_at || "").match(/\d{2}:\d{2}/);
+  const updatedHm = updatedHmMatch ? updatedHmMatch[0] : data.updated_at;
 
   return (
     <div className="space-y-6">
@@ -1111,16 +1130,43 @@ export default function MarketTab({
       <section className="fade-up space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-4">
           <div className="max-w-3xl">
-            <div className="mb-2 inline-flex items-center gap-2 rounded-full border border-slate-200 bg-white/80 px-3 py-1 text-[11px] font-semibold text-slate-600 dark:border-white/[0.1] dark:bg-obsidian-900/90 dark:text-slate-300">
-              <span className="live-pulse-dot" />
-              <span>{curHdr.badge}</span>
-              <span className="text-slate-400">|</span>
-              <span>Cập nhật lúc {data.updated_at}</span>
+            <div className="mb-2.5 inline-flex flex-wrap items-center gap-2 rounded-full border border-slate-200 bg-white/90 px-3.5 py-1 text-[11.5px] font-medium text-slate-600 shadow-sm dark:border-white/[0.1] dark:bg-obsidian-900/95 dark:text-slate-300">
+              {sessionInfo ? (
+                <>
+                  {sessionInfo.tone === "open" ? (
+                    <span className="live-pulse-dot" />
+                  ) : sessionInfo.tone === "lunch" ? (
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-amber-400 shadow-[0_0_8px_rgba(251,191,36,0.75)]" />
+                  ) : sessionInfo.tone === "after_hours" ? (
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-sky-400 shadow-[0_0_8px_rgba(56,189,248,0.65)]" />
+                  ) : (
+                    <span className="h-2.5 w-2.5 shrink-0 rounded-full bg-slate-400 dark:bg-slate-500" />
+                  )}
+                  <span className="font-bold text-slate-900 dark:text-white">
+                    {sessionInfo.statusLabel}
+                  </span>
+                  <span className="text-slate-300 dark:text-white/20">|</span>
+                  <span className="text-slate-500 dark:text-slate-400">
+                    {sessionInfo.detailLabel}
+                  </span>
+                </>
+              ) : (
+                <>
+                  <span className="live-pulse-dot" />
+                  <span>{curHdr.badge}</span>
+                </>
+              )}
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight text-slate-900 dark:text-white sm:text-3xl">
               {curHdr.title}
             </h1>
-            <p className="mt-1.5 text-xs leading-relaxed text-slate-500 dark:text-slate-400 sm:text-[13px]">
+            <p className="mt-1 text-xs font-medium text-slate-500 dark:text-slate-400">
+              {sessionInfo
+                ? `${sessionInfo.dateLine} · cập nhật ${updatedHm}`
+                : `Cập nhật lúc ${data.updated_at}`}{" "}
+              · {curHdr.badge}
+            </p>
+            <p className="mt-1 text-xs leading-relaxed text-slate-500/90 dark:text-slate-400/90 sm:text-[13px]">
               {curHdr.subtitle}
             </p>
           </div>
@@ -1255,11 +1301,12 @@ export default function MarketTab({
         />
       )}
 
-      {/* ================= 2. DẢI 5 THẺ CHỈ SỐ & ĐA TÀI SẢN (TỔNG QUAN) ================= */}
+      {/* ================= 2. DẢI 6 THẺ CHỈ SỐ & ĐA TÀI SẢN (TỔNG QUAN) ================= */}
       {subView === "all" && (
-        <section className="grid grid-cols-2 gap-3 lg:grid-cols-5">
+        <section className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           {data.index_cards.map((c, idx) => {
             const selected = activeCard?.id === c.id;
+            const hasPx = c.price > 0;
             const up = c.change_pct >= 0;
             return (
               <button
@@ -1278,14 +1325,19 @@ export default function MarketTab({
                       {c.title}
                     </div>
                     <div className="mt-0.5 font-mono text-lg font-extrabold text-slate-900 dark:text-white">
-                      {fmtPrice(c.price, c.is_small)}
+                      {hasPx ? fmtPrice(c.price, c.is_small) : "—"}
                     </div>
                   </div>
                   <MiniSpark values={c.spark} up={up} />
                 </div>
-                <div className={`mt-1 font-mono text-xs font-bold ${pctColor(c.change_pct)}`}>
-                  {c.change >= 0 ? "+" : ""}
-                  {fmtPrice(c.change, c.is_small)} ({fmtPct(c.change_pct)})
+                <div
+                  className={`mt-1 font-mono text-xs font-bold ${
+                    hasPx ? pctColor(c.change_pct) : "text-slate-400"
+                  }`}
+                >
+                  {hasPx
+                    ? `${c.change >= 0 ? "+" : ""}${fmtPrice(c.change, c.is_small)} (${fmtPct(c.change_pct)})`
+                    : "Chờ cổng sàn"}
                 </div>
                 <div className="mt-1 truncate text-[10.5px] text-slate-500 dark:text-slate-400">
                   {c.subtitle}
@@ -1308,17 +1360,20 @@ export default function MarketTab({
                 </div>
                 <div className="mt-1 flex flex-wrap items-baseline gap-3">
                   <span className="font-mono text-3xl font-extrabold text-slate-900 dark:text-white">
-                    {fmtPrice(activeCard.price, activeCard.is_small)}
+                    {activeCard.price > 0 ? fmtPrice(activeCard.price, activeCard.is_small) : "—"}
                   </span>
                   <span
                     className={`rounded-md px-2 py-0.5 font-mono text-xs font-bold ${
-                      activeCard.change_pct >= 0
-                        ? "bg-emerald-500/15 text-emerald-500"
-                        : "bg-red-500/15 text-red-400"
+                      activeCard.price <= 0
+                        ? "bg-slate-500/15 text-slate-400"
+                        : activeCard.change_pct >= 0
+                          ? "bg-emerald-500/15 text-emerald-500"
+                          : "bg-red-500/15 text-red-400"
                     }`}
                   >
-                    {activeCard.change >= 0 ? "+" : ""}
-                    {fmtPrice(activeCard.change, activeCard.is_small)} • {fmtPct(activeCard.change_pct)}
+                    {activeCard.price > 0
+                      ? `${activeCard.change >= 0 ? "+" : ""}${fmtPrice(activeCard.change, activeCard.is_small)} • ${fmtPct(activeCard.change_pct)}`
+                      : "Chờ cổng sàn"}
                   </span>
                   <span className="text-xs text-slate-500 dark:text-slate-400">
                     {activeCard.subtitle}
@@ -1342,7 +1397,13 @@ export default function MarketTab({
                 className="cta-white-pill inline-flex h-9 items-center gap-1.5 rounded-full bg-slate-900 px-4 text-xs font-bold text-white dark:bg-white dark:text-[#090C12]"
               >
                 <Zap className="h-3.5 w-3.5" />
-                Dự báo AI ({activeCard.forecast_ticker})
+                Dự báo AI (
+                {activeCard.forecast_ticker === "VNINDEX"
+                  ? "VN-Index"
+                  : activeCard.forecast_ticker === "VN30"
+                    ? "VN30-Index"
+                    : activeCard.forecast_ticker}
+                )
               </button>
             </div>
 
@@ -2391,17 +2452,17 @@ export default function MarketTab({
                 <tr>
                   <th className="w-9 py-2.5 pl-1">#</th>
                   <th className="py-2.5">Mã</th>
-                  <th className="py-2.5 text-right">Giá</th>
+                  <th className="py-2.5 text-right">Giá (1,000đ)</th>
                   <th className="py-2.5 text-right">+/-</th>
                   <th className="py-2.5 text-right">%</th>
                   <th className="py-2.5 text-center">Trong phiên</th>
                   <th className="py-2.5 text-right">KL</th>
-                  <th className="py-2.5 text-right">GT</th>
+                  <th className="py-2.5 text-right">GT (tỷ)</th>
                   <th className="py-2.5 text-right">KL/TB20</th>
-                  <th className="py-2.5 text-right">NN ròng</th>
+                  <th className="py-2.5 text-right">NN ròng (tỷ)</th>
                   <th className="py-2.5 text-right">1 tuần</th>
                   <th className="py-2.5 text-right">1 tháng</th>
-                  <th className="py-2.5 text-right">Vốn hóa</th>
+                  <th className="py-2.5 text-right">Vốn hóa (tỷ)</th>
                   <th className="py-2.5 pr-1 text-right">Dự đoán</th>
                 </tr>
               </thead>
@@ -2861,27 +2922,39 @@ export default function MarketTab({
         <section className="grid gap-4 lg:grid-cols-3">
           {/* Card 1: Rổ chuẩn AI & Phái sinh */}
           <div className="bento-card flex flex-col justify-between rounded-2xl border border-slate-200/90 bg-white/90 p-5 dark:border-white/[0.08] dark:bg-obsidian-900/90">
-            <div>
-              <div className="text-xs font-bold text-slate-400">Chỉ số Đại diện &amp; Chuẩn AI</div>
-              <div className="mt-2 flex items-baseline justify-between">
+            {(() => {
+              const vn30Official = data.vn_indices?.VN30;
+              const hasVn30 = Boolean(vn30Official && vn30Official.price > 0);
+              return (
                 <div>
-                  <div className="text-[11px] text-slate-400">VN30-Composite</div>
-                  <div className="font-mono text-2xl font-extrabold text-slate-900 dark:text-white">
-                    {fmtPrice(data.index_cards[0]?.price)}
+                  <div className="text-xs font-bold text-slate-400">Chỉ số Đại diện &amp; Chuẩn AI</div>
+                  <div className="mt-2 flex items-baseline justify-between">
+                    <div>
+                      <div className="text-[11px] text-slate-400">VN30-Index</div>
+                      <div className="font-mono text-2xl font-extrabold text-slate-900 dark:text-white">
+                        {hasVn30 && vn30Official ? fmtPrice(vn30Official.price) : "—"}
+                      </div>
+                    </div>
+                    <div className="text-right">
+                      <div className="text-[11px] text-slate-400">Biến động phiên</div>
+                      <div
+                        className={`font-mono text-sm font-bold ${
+                          hasVn30 && vn30Official
+                            ? pctColor(vn30Official.change_pct)
+                            : "text-slate-400"
+                        }`}
+                      >
+                        {hasVn30 && vn30Official ? fmtPct(vn30Official.change_pct) : "Chờ cổng sàn"}
+                      </div>
+                    </div>
                   </div>
+                  <p className="mt-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
+                    4 tài sản chuẩn đã tối ưu siêu tham số Bayesian Optuna &amp; kiểm định Walk-Forward:
+                    <b className="text-slate-800 dark:text-slate-200"> VCB.VN, FPT.VN, GC=F, EURUSD=X</b>.
+                  </p>
                 </div>
-                <div className="text-right">
-                  <div className="text-[11px] text-slate-400">Biến động phiên</div>
-                  <div className={`font-mono text-sm font-bold ${pctColor(data.index_cards[0]?.change_pct ?? 0)}`}>
-                    {fmtPct(data.index_cards[0]?.change_pct ?? 0)}
-                  </div>
-                </div>
-              </div>
-              <p className="mt-3 text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-                4 tài sản chuẩn đã tối ưu siêu tham số Bayesian Optuna &amp; kiểm định Walk-Forward:
-                <b className="text-slate-800 dark:text-slate-200"> VCB.VN, FPT.VN, GC=F, EURUSD=X</b>.
-              </p>
-            </div>
+              );
+            })()}
             <div className="mt-4 flex justify-end">
               <button
                 onClick={onOpenTerminal}

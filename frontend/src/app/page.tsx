@@ -576,6 +576,7 @@ export default function FinQuantProApp() {
             authUser={authUser}
             authToken={authToken}
             dbStatus={dbStatus}
+            onDbStatusChange={setDbStatus}
             liveResult={liveResult}
             onOpenAuth={() => setAuthModalOpen(true)}
             onSelectStock={(st) => {

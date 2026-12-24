@@ -123,6 +123,74 @@ class TestAuthPermissionsAndRateLimit(unittest.TestCase):
         self.assertFalse(ok4)
         self.assertGreaterEqual(retry4, 1)
 
+    def test_azure_sql_wake_retry_diagnostics_and_reconnect(self):
+        from unittest.mock import MagicMock, patch
+        import pyodbc
+
+        self.assertIn("Error 40613", db._format_sqlserver_error("('HY000', '... 40613 ... is not currently available')"))
+        self.assertIn("Error 40615", db._format_sqlserver_error("Client with IP is not allowed to access the server (40615)"))
+        self.assertIn("Error 18456", db._format_sqlserver_error("Login failed for user 'sa' (18456)"))
+        self.assertIn("Error 11001", db._format_sqlserver_error("No such host is known (11001)"))
+
+        mock_env = {
+            "SQLSERVER_SERVER": "demo-wake.database.windows.net",
+            "SQLSERVER_DB": "Finance_Hybrid_DB",
+            "SQLSERVER_USER": "demo_user",
+            "SQLSERVER_PASSWORD": "demo_password",
+        }
+
+        def _make_healthy_conn():
+            cur = MagicMock()
+            cur.fetchone.side_effect = [(11,), (1,)]
+            conn = MagicMock()
+            conn.cursor.return_value = cur
+            conn.__enter__.return_value = conn
+            conn.__exit__.return_value = False
+            return conn
+
+        # Case A: 3 lần đầu lỗi 40613 (đang ngủ đông), lần thứ 4 Azure thức dậy -> kết nối lại thành công
+        wake_calls = {"n": 0}
+
+        def _connect_wake(*_args, **_kwargs):
+            wake_calls["n"] += 1
+            if wake_calls["n"] <= 3:
+                raise RuntimeError("('HY000', '... 40613 ... is not currently available')")
+            return _make_healthy_conn()
+
+        with (
+            patch.dict(db.os.environ, mock_env, clear=False),
+            patch.object(db, "_AZURE_WAKE_BACKOFF_SECS", (0.0, 0.0, 0.0, 0.0)),
+            patch.object(db, "_pick_odbc_driver", return_value="ODBC Driver 17 for SQL Server"),
+            patch.object(db, "load_dotenv_files", return_value=None),
+            patch.object(pyodbc, "connect", side_effect=_connect_wake),
+        ):
+            st_ok = db.reconnect_sqlserver()
+            self.assertTrue(st_ok["is_sqlserver"])
+            self.assertEqual(st_ok["engine"], "sqlserver")
+            # 3 lỗi + 1 probe thành công + 1 kết nối kiểm tra schema fast-path = 5 lần gọi
+            self.assertEqual(wake_calls["n"], 5)
+
+        # Case B: Lỗi vĩnh viễn 11001 -> dừng ngay ở lần 1 (không sleep retry) và trả chẩn đoán sạch
+        db._DB_STATE.update({"initialized": True, "engine": "sqlite_fallback", "conn_str": None, "note": "reset"})
+        perm_calls = {"n": 0}
+
+        def _connect_perm(*_args, **_kwargs):
+            perm_calls["n"] += 1
+            raise RuntimeError("('08001', '... No such host is known (11001)')")
+
+        with (
+            patch.dict(db.os.environ, mock_env, clear=False),
+            patch.object(db, "_AZURE_WAKE_BACKOFF_SECS", (0.0, 0.0, 0.0, 0.0)),
+            patch.object(db, "_pick_odbc_driver", return_value="ODBC Driver 17 for SQL Server"),
+            patch.object(db, "load_dotenv_files", return_value=None),
+            patch.object(pyodbc, "connect", side_effect=_connect_perm),
+        ):
+            st_fail = db.reconnect_sqlserver()
+            self.assertFalse(st_fail["is_sqlserver"])
+            self.assertEqual(st_fail["engine"], "sqlite_fallback")
+            self.assertEqual(perm_calls["n"], 1)
+            self.assertIn("Error 11001", st_fail["label"])
+
 
 if __name__ == "__main__":
     unittest.main()

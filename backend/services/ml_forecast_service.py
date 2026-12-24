@@ -46,15 +46,62 @@ TECH_FEATURE_COLS = [
 ]
 
 
-def select_macro_specs_for_symbol(symbol: str) -> list[tuple[str, str]]:
-    """Chọn cặp biến ngoại sinh vĩ mô chuẩn xác theo từng lớp tài sản tài chính."""
+def is_vn_index_derivative(symbol: str) -> bool:
+    """Nhận diện Hợp đồng tương lai chỉ số Việt Nam (VN30F1M/2M/1Q/2Q, VN100F..., hoặc mã kỳ hạn VN30F2701)."""
     sym = str(symbol or "").strip().upper()
-    if sym.endswith(".VN") or (len(sym) == 3 and sym.isalnum()):
+    return bool(re.match(r"^(?:VN(?:30|100)F(?:1M|2M|1Q|2Q|\d{4})|F1M|F2M|F1Q|F2Q)$", sym))
+
+
+def _third_thursday_date(year: int, month: int):
+    import datetime as _dt
+
+    d0 = _dt.date(year, month, 1)
+    offset = (3 - d0.weekday()) % 7
+    return d0 + _dt.timedelta(days=offset + 14)
+
+
+def _compute_hnx_ttm_norm_array(dates_like) -> np.ndarray:
+    """
+    Tính số phiên giao dịch còn lại đến ngày đáo hạn HĐTL gần nhất (Thứ Năm lần thứ 3 hàng tháng trên HNX),
+    chuẩn hóa về [0.0, 1.2] (chia 22 phiên/tháng). Hoàn toàn tất định theo lịch nên biết chính xác cho cả T+1..T+N.
+    """
+    dts = pd.to_datetime(pd.Series(dates_like)).dt.date.tolist()
+    out = np.empty(len(dts), dtype=np.float64)
+    for idx, d in enumerate(dts):
+        exp = _third_thursday_date(d.year, d.month)
+        if d > exp:
+            ny = d.year + 1 if d.month == 12 else d.year
+            nm = 1 if d.month == 12 else d.month + 1
+            exp = _third_thursday_date(ny, nm)
+        b_days = max(0, int(np.busday_count(d.isoformat(), exp.isoformat())))
+        out[idx] = min(1.25, b_days / 22.0)
+    return out
+
+
+def select_macro_specs_for_symbol(symbol: str) -> list[tuple[str, str]]:
+    """Chọn bộ biến ngoại sinh vĩ mô / dẫn dắt chuẩn xác theo từng lớp tài sản tài chính."""
+    sym = str(symbol or "").strip().upper()
+    if is_vn_index_derivative(sym) or sym in ("VNINDEX", "VN30") or sym.endswith(".VN") or (len(sym) == 3 and sym.isalnum()):
         return [("^GSPC", "SP500_Ret"), ("VND=X", "USDVND_Ret")]
     if sym.endswith("=X"):
         return [("^GSPC", "SP500_Ret"), ("^TNX", "US10Y_Ret")]
-    # Vàng/Hàng hóa (=F), Crypto (-USD) và Cổ phiếu Quốc tế (AAPL, NVDA, MSFT...)
+    if sym.endswith("-USD"):
+        # Tài sản số (Crypto 24/7): ghép chỉ số công nghệ Nasdaq + DXY; với Altcoin ghép thêm nhân tố dẫn dắt Bitcoin (BTC_Lead_Ret)
+        if sym == "BTC-USD":
+            return [("^IXIC", "NASDAQ_Ret"), ("DX-Y.NYB", "DXY_Ret"), ("^VIX", "VIX_Ret")]
+        return [("BTC-USD", "BTC_Lead_Ret"), ("^IXIC", "NASDAQ_Ret"), ("DX-Y.NYB", "DXY_Ret")]
+    # Vàng/Hàng hóa (=F) và Cổ phiếu Quốc tế (AAPL, NVDA, MSFT...)
     return [("DX-Y.NYB", "DXY_Ret"), ("^TNX", "US10Y_Ret")]
+
+
+def _to_ns_date(values) -> pd.Series:
+    """Chuẩn hóa cột ngày về datetime64[ns] (tz-naive, 00:00:00) để tránh lỗi lệch resolution <M8[us] vs <M8[s] trên Pandas 3.x."""
+    dt = pd.to_datetime(values)
+    if not isinstance(dt, pd.Series):
+        dt = pd.Series(dt)
+    if getattr(dt.dt, "tz", None) is not None:
+        dt = dt.dt.tz_localize(None)
+    return dt.dt.normalize().astype("datetime64[ns]")
 
 
 def _safe_cache_slug(symbol: str, n_years: int) -> str:
@@ -73,7 +120,7 @@ def _load_macro_log_returns(
     Chỉ dùng ffill (dữ liệu quá khứ đã đóng cửa) -> Tuyệt đối không rò rỉ tương lai (Zero Leakage).
     """
     specs = select_macro_specs_for_symbol(symbol)
-    base = pd.DataFrame({"Date": pd.to_datetime(df_dates).dt.normalize()})
+    base = pd.DataFrame({"Date": _to_ns_date(df_dates).reset_index(drop=True)})
     active_cols: list[str] = []
 
     yf_syms = tuple(s[0] for s in specs)
@@ -89,9 +136,11 @@ def _load_macro_log_returns(
         for _yf_tk, col_name in specs:
             ser_ret = cached_by_col.get(col_name)
             if ser_ret is not None and not ser_ret.empty:
+                ser_use = ser_ret.copy()
+                ser_use["Date"] = _to_ns_date(ser_use["Date"])
                 merged = pd.merge_asof(
-                    base.sort_values("Date"),
-                    ser_ret.sort_values("Date"),
+                    base[["Date"]].sort_values("Date"),
+                    ser_use.sort_values("Date"),
                     on="Date",
                     direction="backward",
                 )
@@ -117,15 +166,17 @@ def _load_macro_log_returns(
 
     # Dự phòng ngoại tuyến từ các file CSV chuẩn trong artifacts nếu mất mạng
     offline_fallback_files = {
-        "SP500_Ret": os.path.join(artifacts_dir, "VCB_VN", "full_ohlcv_features.csv"),
-        "USDVND_Ret": os.path.join(artifacts_dir, "VCB_VN", "full_ohlcv_features.csv"),
-        "DXY_Ret": os.path.join(artifacts_dir, "GC_F", "full_ohlcv_features.csv"),
-        "US10Y_Ret": os.path.join(artifacts_dir, "GC_F", "full_ohlcv_features.csv"),
+        "SP500_Ret": (os.path.join(artifacts_dir, "VCB_VN", "full_ohlcv_features.csv"), "SP500_Ret"),
+        "NASDAQ_Ret": (os.path.join(artifacts_dir, "VCB_VN", "full_ohlcv_features.csv"), "SP500_Ret"),
+        "USDVND_Ret": (os.path.join(artifacts_dir, "VCB_VN", "full_ohlcv_features.csv"), "USDVND_Ret"),
+        "DXY_Ret": (os.path.join(artifacts_dir, "GC_F", "full_ohlcv_features.csv"), "DXY_Ret"),
+        "US10Y_Ret": (os.path.join(artifacts_dir, "GC_F", "full_ohlcv_features.csv"), "US10Y_Ret"),
     }
 
     built_cache: dict[str, pd.DataFrame] = {}
     for yf_tk, col_name in specs:
         ser_ret = None
+        clip_lim = 0.35 if col_name in ("BTC_Lead_Ret", "VIX_Ret") else 0.15
         if raw_macro is not None and not raw_macro.empty:
             try:
                 if isinstance(raw_macro.columns, pd.MultiIndex):
@@ -145,7 +196,7 @@ def _load_macro_log_returns(
                 if sub is not None and "Close" in sub.columns:
                     sub = sub.dropna(subset=["Close"]).reset_index()
                     sub = sub.rename(columns={sub.columns[0]: "Date"})
-                    sub["Date"] = pd.to_datetime(sub["Date"]).dt.tz_localize(None).dt.normalize()
+                    sub["Date"] = _to_ns_date(sub["Date"])
                     sub = sub.drop_duplicates(subset=["Date"]).sort_values("Date")
                     closes_m = pd.to_numeric(sub["Close"], errors="coerce").replace(0, np.nan).dropna()
                     if len(closes_m) >= 30:
@@ -154,25 +205,30 @@ def _load_macro_log_returns(
                             np.maximum(closes_m.values, 1e-6)
                             / np.maximum(closes_m.shift(1).bfill().values, 1e-6)
                         )
-                        sub[col_name] = sub[col_name].clip(-0.15, 0.15)
+                        sub[col_name] = sub[col_name].clip(-clip_lim, clip_lim)
                         ser_ret = sub[["Date", col_name]]
             except Exception:
                 ser_ret = None
 
         if ser_ret is None:
-            fb_csv = offline_fallback_files.get(col_name)
-            if fb_csv and os.path.exists(fb_csv):
+            fb_spec = offline_fallback_files.get(col_name)
+            if fb_spec and os.path.exists(fb_spec[0]):
                 try:
-                    fb_df = pd.read_csv(fb_csv, usecols=["Date", col_name]).dropna()
-                    fb_df["Date"] = pd.to_datetime(fb_df["Date"]).dt.tz_localize(None).dt.normalize()
+                    fb_path, src_col = fb_spec
+                    fb_df = pd.read_csv(fb_path, usecols=["Date", src_col]).dropna()
+                    if src_col != col_name:
+                        fb_df = fb_df.rename(columns={src_col: col_name})
+                    fb_df["Date"] = _to_ns_date(fb_df["Date"])
                     ser_ret = fb_df.drop_duplicates(subset=["Date"]).sort_values("Date")
                 except Exception:
                     ser_ret = None
 
         if ser_ret is not None and not ser_ret.empty:
+            ser_ret = ser_ret.copy()
+            ser_ret["Date"] = _to_ns_date(ser_ret["Date"])
             built_cache[col_name] = ser_ret
             merged = pd.merge_asof(
-                base.sort_values("Date"),
+                base[["Date"]].sort_values("Date"),
                 ser_ret.sort_values("Date"),
                 on="Date",
                 direction="backward",
@@ -205,6 +261,121 @@ def _estimate_ar1_params(series_train: np.ndarray) -> tuple[float, float]:
     return phi, sigma
 
 
+def _build_derivatives_analytics(
+    *,
+    symbol: str,
+    last_fut_close: float,
+    last_spot_close: float | None,
+    last_date_ts: pd.Timestamp,
+    derivative_meta: dict | None,
+    f_mean: np.ndarray,
+    f_low: np.ndarray,
+    f_high: np.ndarray,
+    clean_float_fn,
+) -> dict:
+    """
+    Tính toán bảng Chiến lược Phái sinh 2 chiều (LONG / SHORT) chuẩn HNX & VSD:
+      - Định giá lý thuyết Cost-of-Carry Fair Value: F* = S_0 * exp((r_f - q) * (days_to_expiry / 365))
+      - Phân tích độ lệch Basis (F_0 - S_0) và chênh lệch Mispricing (F_0 - F*)
+      - Tín hiệu 2 chiều LONG / SHORT / QUAN SÁT kèm lãi/lỗ dự kiến trên 1 HĐ (100,000đ/điểm) & ROI trên ký quỹ 17%.
+    """
+    import math
+
+    sym_u = str(symbol or "").strip().upper()
+    d_cur = pd.to_datetime(last_date_ts).date()
+    if derivative_meta and derivative_meta.get("expiry_iso"):
+        exp_iso = str(derivative_meta["expiry_iso"])[:10]
+        exp_date = pd.to_datetime(exp_iso).date()
+        exp_disp = str(derivative_meta.get("expiry_display") or exp_date.strftime("%d/%m/%Y"))
+        contract_code = str(derivative_meta.get("code") or sym_u)
+        alias = str(derivative_meta.get("alias") or "F1M")
+    else:
+        exp_date = _third_thursday_date(d_cur.year, d_cur.month)
+        if d_cur > exp_date:
+            ny = d_cur.year + 1 if d_cur.month == 12 else d_cur.year
+            nm = 1 if d_cur.month == 12 else d_cur.month + 1
+            exp_date = _third_thursday_date(ny, nm)
+        exp_disp = exp_date.strftime("%d/%m/%Y")
+        contract_code = f"VN30F{str(exp_date.year)[-2:]}{exp_date.month:02d}"
+        alias = "F1M"
+
+    sessions_left = max(0, int(np.busday_count(d_cur.isoformat(), exp_date.isoformat())))
+    cal_days_left = max(0, int((exp_date - d_cur).days))
+
+    spot_px = float(last_spot_close) if (last_spot_close is not None and last_spot_close > 0) else float(last_fut_close)
+    basis_pts = float(last_fut_close) - spot_px
+    basis_pct = (basis_pts / max(spot_px, 1.0)) * 100.0
+
+    # Lãi suất phi rủi ro liên ngân hàng VN (~4.5%/năm) trừ tỷ suất cổ tức rổ VN30 (~1.8%/năm) => net carry ~2.7%/năm
+    net_carry_rate = 0.027
+    fair_val = spot_px * math.exp(net_carry_rate * (cal_days_left / 365.0))
+    mispricing_pts = float(last_fut_close) - fair_val
+    if mispricing_pts > 3.0:
+        valuation_status = "Premium (Cao hơn Fair Value)"
+    elif mispricing_pts < -3.0:
+        valuation_status = "Discount (Chiết khấu dưới Fair Value)"
+    else:
+        valuation_status = "Cân bằng quanh Fair Value"
+
+    pred_t1 = float(f_mean[0]) if len(f_mean) > 0 else float(last_fut_close)
+    pred_end = float(f_mean[-1]) if len(f_mean) > 0 else float(last_fut_close)
+    delta_t1_pts = pred_t1 - float(last_fut_close)
+    delta_end_pts = pred_end - float(last_fut_close)
+    weighted_pts = 0.40 * delta_t1_pts + 0.60 * delta_end_pts
+
+    # Ngưỡng vượt phí giao dịch + thuế + trượt giá 2 chiều trên HNX (~2.5 điểm)
+    if weighted_pts >= 2.5:
+        action = "LONG"
+        action_label = "MỞ VỊ THẾ MUA (LONG)"
+        exp_pnl_pts = max(delta_end_pts, delta_t1_pts)
+        tp_pts = float(np.max(f_high[: min(5, len(f_high))])) if len(f_high) > 0 else pred_end + 10.0
+        sl_pts = float(f_low[0]) if len(f_low) > 0 else float(last_fut_close) - 12.0
+    elif weighted_pts <= -2.5:
+        action = "SHORT"
+        action_label = "MỞ VỊ THẾ BÁN (SHORT)"
+        exp_pnl_pts = abs(min(delta_end_pts, delta_t1_pts))
+        tp_pts = float(np.min(f_low[: min(5, len(f_low))])) if len(f_low) > 0 else pred_end - 10.0
+        sl_pts = float(f_high[0]) if len(f_high) > 0 else float(last_fut_close) + 12.0
+    else:
+        action = "NEUTRAL"
+        action_label = "ĐỨNG NGOÀI / QUAN SÁT"
+        exp_pnl_pts = abs(delta_end_pts)
+        tp_pts = float(f_high[0]) if len(f_high) > 0 else float(last_fut_close) + 8.0
+        sl_pts = float(f_low[0]) if len(f_low) > 0 else float(last_fut_close) - 8.0
+
+    mult_vnd = 100_000.0
+    margin_ratio = 0.17
+    est_margin_vnd = round(float(last_fut_close) * mult_vnd * margin_ratio)
+    exp_pnl_vnd = round(exp_pnl_pts * mult_vnd)
+    margin_roi_pct = (exp_pnl_vnd / max(1.0, float(est_margin_vnd))) * 100.0
+
+    return {
+        "contract_code": contract_code,
+        "alias": alias,
+        "underlying": "VN30",
+        "futures_price": clean_float_fn(round(float(last_fut_close), 2)),
+        "vn30_spot": clean_float_fn(round(spot_px, 2)),
+        "basis_points": clean_float_fn(round(basis_pts, 2)),
+        "basis_pct": clean_float_fn(round(basis_pct, 3)),
+        "fair_value": clean_float_fn(round(fair_val, 2)),
+        "mispricing_points": clean_float_fn(round(mispricing_pts, 2)),
+        "valuation_status": valuation_status,
+        "expiry_date": exp_disp,
+        "sessions_to_expiry": sessions_left,
+        "action": action,
+        "action_label": action_label,
+        "delta_t1_points": clean_float_fn(round(delta_t1_pts, 2)),
+        "delta_horizon_points": clean_float_fn(round(delta_end_pts, 2)),
+        "take_profit_price": clean_float_fn(round(tp_pts, 2)),
+        "stop_loss_price": clean_float_fn(round(sl_pts, 2)),
+        "multiplier_vnd": 100000,
+        "margin_ratio_pct": 17.0,
+        "est_margin_per_contract_vnd": int(est_margin_vnd),
+        "expected_pnl_per_contract_vnd": int(exp_pnl_vnd),
+        "expected_margin_roi_pct": clean_float_fn(round(margin_roi_pct, 2)),
+    }
+
+
 def run_upgraded_live_forecast_locked(
     *,
     symbol: str,
@@ -220,6 +391,8 @@ def run_upgraded_live_forecast_locked(
     check_cancelled_fn=None,
     force_retrain: bool = False,
     use_macro: bool = True,
+    underlying_spot_df: pd.DataFrame | None = None,
+    derivative_meta: dict | None = None,
 ) -> dict:
     """
     Thực thi pipeline Stationary Hybrid Prophet–LSTM đa biến (7 Kỹ thuật + Vĩ mô liên thị trường)
@@ -239,6 +412,8 @@ def run_upgraded_live_forecast_locked(
             check_cancelled_fn()
 
     df = df_raw.copy().reset_index(drop=True)
+    df["Date"] = _to_ns_date(df["Date"])
+    df = df.sort_values("Date").reset_index(drop=True)
     close = df["Close"]
     report_fn(14, "Đang tính 7 chỉ báo kỹ thuật dừng & ghép biến ngoại sinh vĩ mô...")
 
@@ -267,6 +442,65 @@ def run_upgraded_live_forecast_locked(
     df["BB_Pos"] = (close - df["BB_Lower"]) / (df["BB_Upper"] - df["BB_Lower"] + 1e-9)
     df["RSI_Norm"] = (df["RSI_14"] - 50.0) / 50.0
 
+    is_derivative = is_vn_index_derivative(symbol)
+    sym_upper = str(symbol or "").strip().upper()
+    if is_derivative:
+        asset_class = "derivatives"
+    elif is_crypto:
+        asset_class = "crypto"
+    elif sym_upper.endswith("=X"):
+        asset_class = "forex"
+    elif sym_upper.endswith("=F"):
+        asset_class = "commodity"
+    else:
+        asset_class = "equity"
+
+    domain_cols: list[str] = []
+    last_spot_close: float | None = None
+
+    # Đặc trưng chuyên biệt 1: Hợp đồng tương lai chỉ số (VN30F1M/2M/1Q/2Q) — Chu kỳ Đáo hạn + VN30 cơ sở + Basis
+    if is_derivative:
+        df["TTM_Norm"] = _compute_hnx_ttm_norm_array(df["Date"])
+        domain_cols.append("TTM_Norm")
+        if underlying_spot_df is not None and not underlying_spot_df.empty and "Close" in underlying_spot_df.columns:
+            sp = underlying_spot_df[["Date", "Close"]].dropna().copy()
+            sp["Date"] = _to_ns_date(sp["Date"])
+            sp = sp.drop_duplicates(subset=["Date"]).sort_values("Date")
+            if len(sp) >= 30:
+                last_spot_close = float(sp["Close"].iloc[-1])
+                sp = sp.rename(columns={"Close": "Spot_Close"})
+                sp["VN30_Spot_Ret"] = np.log(
+                    np.maximum(sp["Spot_Close"].to_numpy(dtype=np.float64), 1e-6)
+                    / np.maximum(sp["Spot_Close"].shift(1).bfill().to_numpy(dtype=np.float64), 1e-6)
+                ).clip(-0.12, 0.12)
+                base_d = pd.DataFrame({"Date": _to_ns_date(df["Date"]).reset_index(drop=True)})
+                m_sp = pd.merge_asof(
+                    base_d.sort_values("Date"),
+                    sp[["Date", "Spot_Close", "VN30_Spot_Ret"]].sort_values("Date"),
+                    on="Date",
+                    direction="backward",
+                )
+                spot_aligned = pd.to_numeric(m_sp["Spot_Close"], errors="coerce").bfill().ffill().to_numpy(dtype=np.float64)
+                df["VN30_Spot_Ret"] = pd.to_numeric(m_sp["VN30_Spot_Ret"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64)
+                df["Basis_Pct"] = np.clip((df["Close"].to_numpy(dtype=np.float64) - spot_aligned) / np.maximum(spot_aligned, 1.0), -0.08, 0.08)
+                domain_cols.extend(["VN30_Spot_Ret", "Basis_Pct"])
+
+    # Đặc trưng chuyên biệt 2: Tài sản số (Crypto 24/7) — Độ biến động biên trong ngày Parkinson (1980) + Đột biến khối lượng Vol_ZScore
+    elif is_crypto:
+        hi_arr = pd.to_numeric(df["High"], errors="coerce").fillna(close).to_numpy(dtype=np.float64)
+        lo_arr = pd.to_numeric(df["Low"], errors="coerce").fillna(close).to_numpy(dtype=np.float64)
+        hi_safe = np.maximum(hi_arr, np.maximum(lo_arr, 1e-8))
+        lo_safe = np.maximum(np.minimum(lo_arr, hi_safe), 1e-8)
+        park_denom = float(np.sqrt(4.0 * np.log(2.0)))
+        df["Parkinson_Vol"] = np.clip(np.log(hi_safe / lo_safe) / park_denom, 0.0, 0.35)
+
+        vol_arr = np.maximum(pd.to_numeric(df["Volume"], errors="coerce").fillna(0.0).to_numpy(dtype=np.float64), 0.0)
+        log_vol = np.log1p(vol_arr)
+        vol_ma20 = pd.Series(log_vol).rolling(20, min_periods=5).mean().bfill().fillna(0.0).to_numpy(dtype=np.float64)
+        vol_sd20 = pd.Series(log_vol).rolling(20, min_periods=5).std(ddof=1).bfill().fillna(1.0).to_numpy(dtype=np.float64)
+        df["Vol_ZScore"] = np.clip((log_vol - vol_ma20) / (vol_sd20 + 1e-6), -3.5, 3.5)
+        domain_cols.extend(["Parkinson_Vol", "Vol_ZScore"])
+
     macro_cols: list[str] = []
     if use_macro:
         macro_df, macro_cols = _load_macro_log_returns(df["Date"], symbol, n_years, artifacts_dir)
@@ -277,7 +511,7 @@ def run_upgraded_live_forecast_locked(
     if len(df) < 120:
         raise ValueError(f"Dữ liệu lịch sử của '{symbol}' quá ngắn ({len(df)} phiên < 120 phiên).")
 
-    feature_cols = TECH_FEATURE_COLS + macro_cols
+    feature_cols = TECH_FEATURE_COLS + domain_cols + macro_cols
     n_feats = len(feature_cols)
     time_step = 30
     n = len(df)
@@ -346,6 +580,7 @@ def run_upgraded_live_forecast_locked(
             bundle.get("sim_noise_std", aleatoric_std * float(np.clip(conformal_q95 / 1.96, 0.90, 1.85)))
         )
         macro_ar_params = bundle.get("macro_ar_params", {})
+        domain_ar_params = bundle.get("domain_ar_params", {})
         metrics = bundle["metrics"]
         stat_tests = bundle.get("statistical_tests", {})
 
@@ -524,6 +759,20 @@ def run_upgraded_live_forecast_locked(
             for mc in macro_cols
         }
 
+        domain_ar_params: dict = {}
+        if "Basis_Pct" in domain_cols:
+            domain_ar_params["Basis_Pct"] = _estimate_ar1_params(
+                df["Basis_Pct"].iloc[:train_size].to_numpy(dtype=np.float64)
+            )
+        if "Vol_ZScore" in domain_cols:
+            domain_ar_params["Vol_ZScore"] = _estimate_ar1_params(
+                df["Vol_ZScore"].iloc[:train_size].to_numpy(dtype=np.float64)
+            )
+        if "Parkinson_Vol" in domain_cols:
+            domain_ar_params["Parkinson_Base"] = float(
+                np.mean(df["Parkinson_Vol"].iloc[:train_size].to_numpy(dtype=np.float64))
+            )
+
         # 3. Prophet toàn chuỗi cho tương lai (dựng sẵn tối đa 30 phiên để Fast Cache tái sử dụng cho mọi horizon <= 30)
         report_fn(72, "Đang dựng xu hướng Prophet cho các phiên tương lai...")
         max_h = max(30, int(n_future))
@@ -552,6 +801,8 @@ def run_upgraded_live_forecast_locked(
                     "trained_date_iso": today_iso,
                     "last_bar_iso": last_bar_iso,
                     "feature_cols": feature_cols,
+                    "domain_features": domain_cols,
+                    "domain_ar_params": domain_ar_params,
                     "macro_features": macro_cols,
                     "time_step": time_step,
                     "scaler": scaler,
@@ -590,6 +841,25 @@ def run_upgraded_live_forecast_locked(
         mc: np.full(n_mc, float(df[mc].iloc[-1]), dtype=np.float64)
         for mc in macro_cols
     }
+
+    f_ttm_norm = _compute_hnx_ttm_norm_array(f_dates) if "TTM_Norm" in domain_cols else None
+    basis_state = None
+    basis_phi, basis_sig = 0.65, 0.004
+    if "Basis_Pct" in domain_cols:
+        basis_state = np.full(n_mc, float(df["Basis_Pct"].iloc[-1]), dtype=np.float64)
+        basis_phi, basis_sig = domain_ar_params.get("Basis_Pct", (0.65, 0.004))
+
+    park_state = None
+    park_base = 0.015
+    if "Parkinson_Vol" in domain_cols:
+        park_state = np.full(n_mc, float(df["Parkinson_Vol"].iloc[-1]), dtype=np.float64)
+        park_base = float(domain_ar_params.get("Parkinson_Base", float(df["Parkinson_Vol"].iloc[-1])))
+
+    volz_state = None
+    volz_phi, volz_sig = 0.35, 0.45
+    if "Vol_ZScore" in domain_cols:
+        volz_state = np.full(n_mc, float(df["Vol_ZScore"].iloc[-1]), dtype=np.float64)
+        volz_phi, volz_sig = domain_ar_params.get("Vol_ZScore", (0.35, 0.45))
 
     sc_means = scaler.mean_.astype(np.float64)
     sc_scales = scaler.scale_.astype(np.float64)
@@ -644,6 +914,44 @@ def run_upgraded_live_forecast_locked(
             bb_pos,
             rsi_norm,
         ]
+        nxt_basis = None
+        nxt_spot_ret = nxt_log_ret
+        if "Basis_Pct" in domain_cols and basis_state is not None:
+            ttm_cur = float(f_ttm_norm[step_idx]) if f_ttm_norm is not None else 0.5
+            decay_factor = min(1.0, max(0.15, ttm_cur))
+            nxt_basis = np.clip(
+                basis_phi * decay_factor * basis_state
+                + rng.normal(0.0, max(basis_sig, 0.001) * decay_factor, size=n_mc),
+                -0.08,
+                0.08,
+            )
+            nxt_spot_ret = np.clip(nxt_log_ret - (nxt_basis - basis_state), -0.10, 0.10)
+            basis_state = nxt_basis
+
+        for dc in domain_cols:
+            if dc == "TTM_Norm" and f_ttm_norm is not None:
+                cols_step.append(np.full(n_mc, float(f_ttm_norm[step_idx]), dtype=np.float64))
+            elif dc == "VN30_Spot_Ret":
+                cols_step.append(nxt_spot_ret)
+            elif dc == "Basis_Pct" and nxt_basis is not None:
+                cols_step.append(nxt_basis)
+            elif dc == "Parkinson_Vol" and park_state is not None:
+                nxt_park = np.clip(
+                    0.55 * park_state + 0.45 * np.maximum(np.abs(nxt_log_ret) * 0.90, park_base * 0.60),
+                    0.0,
+                    0.35,
+                )
+                park_state = nxt_park
+                cols_step.append(nxt_park)
+            elif dc == "Vol_ZScore" and volz_state is not None:
+                nxt_volz = np.clip(
+                    volz_phi * volz_state + rng.normal(0.0, max(volz_sig, 0.25), size=n_mc),
+                    -3.5,
+                    3.5,
+                )
+                volz_state = nxt_volz
+                cols_step.append(nxt_volz)
+
         for mc in macro_cols:
             phi_m, sig_m = macro_ar_params.get(mc, (0.0, 0.005))
             nxt_m = phi_m * macro_state[mc] + rng.normal(0.0, sig_m, size=n_mc)
@@ -658,6 +966,22 @@ def run_upgraded_live_forecast_locked(
     f_mean = np.mean(mc_paths, axis=0)
     f_low = np.percentile(mc_paths, 2.5, axis=0)
     f_high = np.percentile(mc_paths, 97.5, axis=0)
+
+    derivatives_analytics = (
+        _build_derivatives_analytics(
+            symbol=symbol,
+            last_fut_close=float(df["Close"].iloc[-1]),
+            last_spot_close=last_spot_close,
+            last_date_ts=df["Date"].iloc[-1],
+            derivative_meta=derivative_meta,
+            f_mean=f_mean,
+            f_low=f_low,
+            f_high=f_high,
+            clean_float_fn=clean_float_fn,
+        )
+        if is_derivative
+        else None
+    )
 
     recent_df = df.tail(180).reset_index(drop=True)
     ohlcv_recent = [
@@ -705,10 +1029,13 @@ def run_upgraded_live_forecast_locked(
         "years": n_years,
         "horizon": n_future,
         "is_crypto": is_crypto,
+        "asset_class": asset_class,
         "last_close": clean_float_fn(df["Close"].iloc[-1]),
         "last_date": df["Date"].iloc[-1].strftime("%d/%m/%Y"),
         "feature_cols": feature_cols,
+        "domain_features": domain_cols,
         "macro_features": macro_cols,
+        "derivatives_analytics": derivatives_analytics,
         "fast_cache_hit": fast_cache_hit,
         "inference_ms": inference_ms,
         "metrics": metrics,

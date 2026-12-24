@@ -161,9 +161,18 @@ export function DerivativesSubPage({
               </>
             )}
           </div>
-          <div className="mt-2.5 border-t border-slate-200/60 pt-2 font-mono text-[11px] text-slate-400 dark:border-white/[0.06]">
-            GT {(f1m?.value_bn ?? 0).toLocaleString("en-US", { maximumFractionDigits: 1 })} tỷ · KL{" "}
-            {(f1m?.volume ?? 0).toLocaleString("en-US")} HĐ
+          <div className="mt-2.5 flex items-center justify-between gap-2 border-t border-slate-200/60 pt-2 font-mono text-[11px] text-slate-400 dark:border-white/[0.06]">
+            <span>
+              GT {(f1m?.value_bn ?? 0).toLocaleString("en-US", { maximumFractionDigits: 1 })} tỷ · KL{" "}
+              {(f1m?.volume ?? 0).toLocaleString("en-US")} HĐ
+            </span>
+            <button
+              type="button"
+              onClick={() => onForecastTicker("VN30F1M", null)}
+              className="shrink-0 font-sans font-bold text-sky-400 hover:underline"
+            >
+              Dự đoán AI VN30F1M →
+            </button>
           </div>
         </div>
 
@@ -491,7 +500,7 @@ export function DerivativesSubPage({
                 <th className="py-2.5 text-right">KL (HĐ)</th>
                 <th className="py-2.5 text-right">GT (tỷ)</th>
                 <th className="py-2.5 text-right">NN ròng (tỷ)</th>
-                <th className="py-2.5 text-right">Dự đoán CS</th>
+                <th className="py-2.5 text-right">Dự đoán AI</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-200/70 dark:divide-white/[0.06]">
@@ -559,7 +568,9 @@ export function DerivativesSubPage({
                   <td className="py-2.5 text-right">
                     <button
                       type="button"
-                      onClick={() => onForecastTicker("VCB.VN", "VCB_VN")}
+                      onClick={() =>
+                        onForecastTicker(c.underlying === "VN30" ? `VN30${c.alias}` : c.code, null)
+                      }
                       className="inline-flex items-center gap-1 rounded-lg border border-sky-500/35 bg-sky-500/10 px-2.5 py-1 font-bold text-sky-400 transition hover:bg-sky-500/20"
                     >
                       <span>Dự đoán</span>

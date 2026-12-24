@@ -1,6 +1,7 @@
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 import urllib.error
@@ -101,6 +102,43 @@ _MARKET_STALE_SEC = 86400
 _MARKET_CACHE_FILE = os.path.join(BASE_DIR, "backend", "market_cache.json")
 
 
+def _sanitize_cached_market_payload(data: dict) -> dict:
+    """Làm sạch các dòng nến nghỉ lễ KL=0 và tính lại TB20 HOSE nếu cache đĩa cũ bị trùng val_bn == avg20_val_bn."""
+    if not isinstance(data, dict):
+        return data
+    for st in data.get("stocks") or []:
+        candles = st.get("candles") or []
+        if any((c.get("volume") or 0) > 0 for c in candles):
+            clean_c = [c for c in candles if (c.get("volume") or 0) > 0]
+            if len(clean_c) >= 2:
+                st["candles"] = clean_c
+    icards = data.get("index_cards") or []
+    vn_card = next((c for c in icards if c.get("id") == "VNINDEX"), None)
+    vn_hist = vn_card.get("history") or [] if vn_card else []
+    vn_idx_map = data.get("vn_indices") or {}
+    vn_i = vn_idx_map.get("VNINDEX")
+    br = data.get("breadth") or {}
+    if vn_i and len(vn_hist) >= 6:
+        v_bn = float(vn_i.get("val_bn") or 0.0)
+        a_bn = float(vn_i.get("avg20_val_bn") or 0.0)
+        if v_bn > 0 and abs(v_bn - a_bn) < 0.15:
+            prior = [p for p in vn_hist[:-1] if (p.get("volume") or 0) > 0 and (p.get("close") or 0) > 0][-20:]
+            cur = vn_hist[-1]
+            cur_proxy = float(cur.get("close") or 0.0) * float(cur.get("volume") or 0.0)
+            if len(prior) >= 5 and cur_proxy > 0:
+                mean_proxy = float(np.mean([float(p["close"]) * float(p["volume"]) for p in prior]))
+                new_avg20 = round(v_bn * (mean_proxy / cur_proxy), 1)
+                vn_i["avg20_val_bn"] = new_avg20
+                old_h_avg = float(br.get("hose_avg20_val_bn") or v_bn)
+                br["hose_avg20_val_bn"] = new_avg20
+                if "avg20_val_bn" in br:
+                    new_tot_avg = round(max(1.0, float(br["avg20_val_bn"]) - old_h_avg + new_avg20), 1)
+                    br["avg20_val_bn"] = new_tot_avg
+                    if br.get("total_val_bn"):
+                        br["liq_ratio_pct"] = round((float(br["total_val_bn"]) / new_tot_avg) * 100.0, 1)
+    return data
+
+
 def _load_market_disk_cache():
     try:
         if not os.path.exists(_MARKET_CACHE_FILE):
@@ -109,7 +147,7 @@ def _load_market_disk_cache():
         with open(_MARKET_CACHE_FILE, "r", encoding="utf-8") as f:
             data = json.load(f)
         if isinstance(data, dict) and len(data.get("stocks") or []) >= 30:
-            return mtime, data
+            return mtime, _sanitize_cached_market_payload(data)
     except Exception:
         pass
     return None
@@ -611,13 +649,20 @@ async def list_benchmarks(_request: Request):
             dm_list = stat_rep.get("dm_comparisons") or []
             dm_pro = next((d for d in dm_list if d.get("baseline_col") == "Prophet"), None)
             last_close = None
+            test_end_date = None
             spark = []
             ohlcv_path = os.path.join(ARTIFACTS_DIR, item["folder"], "full_ohlcv_features.csv")
             if os.path.exists(ohlcv_path):
                 try:
-                    c_series = pd.read_csv(ohlcv_path, usecols=["Close"])["Close"].dropna().tail(32)
+                    o_tail = pd.read_csv(ohlcv_path, usecols=["Date", "Close"]).dropna(subset=["Close"]).tail(32)
+                    c_series = o_tail["Close"]
                     if len(c_series) > 0:
                         last_close = _clean_float(c_series.iloc[-1])
+                        raw_dt = str(o_tail["Date"].iloc[-1])[:10]
+                        if len(raw_dt) == 10 and "-" in raw_dt:
+                            test_end_date = f"{raw_dt[8:10]}/{raw_dt[5:7]}/{raw_dt[0:4]}"
+                        else:
+                            test_end_date = raw_dt
                         spark = [_clean_float(v) for v in c_series.tolist() if _clean_float(v) is not None]
                 except Exception:
                     pass
@@ -625,6 +670,7 @@ async def list_benchmarks(_request: Request):
                 **item,
                 "macro_features": summary.get("macro_features", []),
                 "last_close": last_close,
+                "test_end_date": test_end_date,
                 "spark": spark,
                 "rmse": _clean_float(hyb.get("RMSE")),
                 "mae": _clean_float(hyb.get("MAE")),
@@ -981,6 +1027,135 @@ def _run_live_pipeline_sync(
         )
 
 
+def _resolve_vn_derivative_symbol(symbol: str) -> tuple[bool, str, dict | None]:
+    """Nhận diện mã Phái sinh chỉ số HNX (VN30F1M/2M/1Q/2Q hoặc mã kỳ hạn cụ thể như VN30F2701) và ánh xạ về chuỗi liên tục SSI."""
+    sym_u = str(symbol or "").strip().upper()
+    sched = _compute_vn30f_schedule()
+    alias_map = {f"VN30{t['alias']}": t for t in sched}
+    code_map = {t["code"].upper(): t for t in sched}
+    vn100_map = {t["vn100_code"].upper(): t for t in sched}
+
+    if sym_u in ("F1M", "F2M", "F1Q", "F2Q"):
+        sym_u = f"VN30{sym_u}"
+    if sym_u in alias_map:
+        t = alias_map[sym_u]
+        return True, f"VN30{t['alias']}", t
+    if sym_u in code_map:
+        t = code_map[sym_u]
+        return True, f"VN30{t['alias']}", t
+    if sym_u in vn100_map or sym_u in ("VN100F1M", "VN100F2M"):
+        al = "F2M" if sym_u.endswith("F2M") else "F1M"
+        t = alias_map.get(f"VN30{al}", sched[0])
+        return True, f"VN30{al}", {**t, "code": sym_u}
+    if re.match(r"^VN(?:30|100)F\d{4}$", sym_u):
+        t0 = sched[0]
+        return True, "VN30F1M", {**t0, "code": sym_u}
+    return False, sym_u, None
+
+
+def _fetch_ssi_ohlcv_df(ssi_symbol: str, n_years: int) -> pd.DataFrame | None:
+    """Tải chuỗi lịch sử OHLCV nhiều năm từ cổng SSI Charts History (hỗ trợ VN30F1M/2M/1Q/2Q, VN30, VNINDEX và cổ phiếu VN)."""
+    import datetime as _dt
+
+    sym_q = str(ssi_symbol or "").strip().upper()
+    if not sym_q:
+        return None
+    to_ts = int(_dt.datetime.now().timestamp())
+    fr_ts = to_ts - int(max(2, int(n_years) + 1) * 372 * 86400)
+    url = f"https://iboard-api.ssi.com.vn/statistics/charts/history?resolution=1D&symbol={sym_q}&from={fr_ts}&to={to_ts}"
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Accept": "application/json",
+    }
+    try:
+        try:
+            import requests
+
+            r = requests.get(url, headers=headers, timeout=9.0)
+            r.raise_for_status()
+            d = (r.json() or {}).get("data") or {}
+        except Exception:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=9.0) as resp:
+                d = (json.loads(resp.read().decode("utf-8")) or {}).get("data") or {}
+
+        t_arr = d.get("t") or []
+        o_arr = d.get("o") or []
+        h_arr = d.get("h") or []
+        l_arr = d.get("l") or []
+        c_arr = d.get("c") or []
+        v_arr = d.get("v") or []
+        if not t_arr or not c_arr:
+            return None
+
+        is_index_like = sym_q in ("VNINDEX", "VN30", "HNXIndex", "HNXUpcomIndex") or sym_q.startswith("VN30F") or sym_q.startswith("VN100F")
+        last_raw = float(c_arr[-1] or 0.0)
+        px_scale = 1.0 if (is_index_like or last_raw >= 1000.0) else 1000.0
+
+        recs = []
+        for i in range(min(len(t_arr), len(c_arr))):
+            cl = _clean_float(c_arr[i])
+            if cl is None or cl <= 0:
+                continue
+            op = _clean_float(o_arr[i]) if i < len(o_arr) else cl
+            hi = _clean_float(h_arr[i]) if i < len(h_arr) else max(op or cl, cl)
+            lo = _clean_float(l_arr[i]) if i < len(l_arr) else min(op or cl, cl)
+            vl = float(_clean_float(v_arr[i]) or 0.0) if i < len(v_arr) else 0.0
+            dt_iso = _dt.datetime.fromtimestamp(int(t_arr[i])).strftime("%Y-%m-%d")
+            recs.append({
+                "Date": dt_iso,
+                "Open": float(op or cl) * px_scale,
+                "High": float(hi or cl) * px_scale,
+                "Low": float(lo or cl) * px_scale,
+                "Close": float(cl) * px_scale,
+                "Volume": vl,
+            })
+        if len(recs) < 30:
+            return None
+        df_out = pd.DataFrame(recs)
+        df_out["Date"] = pd.to_datetime(df_out["Date"]).dt.tz_localize(None).astype("datetime64[ns]")
+        df_out = df_out.drop_duplicates(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+        cutoff = df_out["Date"].iloc[-1] - pd.Timedelta(days=int(max(1, n_years) * 366))
+        trimmed = df_out[df_out["Date"] >= cutoff].reset_index(drop=True)
+        return trimmed if len(trimmed) >= 130 else df_out
+    except Exception:
+        return None
+
+
+def _fetch_vndirect_index_df(index_code: str, n_years: int) -> pd.DataFrame | None:
+    """Dự phòng tải lịch sử chỉ số VN30 / VNINDEX từ cổng VNDirect FinInfo khi SSI bận."""
+    code_u = str(index_code or "").strip().upper()
+    if code_u not in ("VN30", "VNINDEX", "HNX", "UPCOM"):
+        return None
+    try:
+        size = min(2500, max(300, int(n_years) * 265))
+        url = f"https://finfo-api.vndirect.com.vn/v4/vnmarket_prices?sort=date:desc&size={size}&q=code:{code_u}"
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Accept": "application/json"},
+        )
+        with urllib.request.urlopen(req, timeout=8.0) as resp:
+            rows = (json.loads(resp.read().decode("utf-8")) or {}).get("data") or []
+        recs = []
+        for r in reversed(rows):
+            dt_s = str(r.get("date") or "")[:10]
+            cl = _clean_float(r.get("close"))
+            if not dt_s or cl is None or cl <= 0:
+                continue
+            op = _clean_float(r.get("open")) or cl
+            hi = _clean_float(r.get("high")) or max(op, cl)
+            lo = _clean_float(r.get("low")) or min(op, cl)
+            vl = float(_clean_float(r.get("nmVolume") or r.get("accumulatedVol")) or 0.0)
+            recs.append({"Date": dt_s, "Open": op, "High": hi, "Low": lo, "Close": cl, "Volume": vl})
+        if len(recs) < 120:
+            return None
+        df_i = pd.DataFrame(recs)
+        df_i["Date"] = pd.to_datetime(df_i["Date"]).dt.tz_localize(None).astype("datetime64[ns]")
+        return df_i.drop_duplicates(subset=["Date"]).sort_values("Date").reset_index(drop=True)
+    except Exception:
+        return None
+
+
 def _fetch_vndirect_history_df(symbol: str, n_years: int):
     """Tải lịch sử OHLCV thực tế từ cổng sàn VNDirect cho các mã HNX / UPCoM / HOSE khi Yahoo Finance thiếu mã."""
     sym_u = symbol.strip().upper()
@@ -1014,7 +1189,7 @@ def _fetch_vndirect_history_df(symbol: str, n_years: int):
         if len(recs) < 120:
             return None
         df_vn = pd.DataFrame(recs)
-        df_vn["Date"] = pd.to_datetime(df_vn["Date"]).dt.tz_localize(None)
+        df_vn["Date"] = pd.to_datetime(df_vn["Date"]).dt.tz_localize(None).astype("datetime64[ns]")
         df_vn = df_vn.drop_duplicates(subset=["Date"]).sort_values("Date").reset_index(drop=True)
         return df_vn
     except Exception:
@@ -1044,19 +1219,61 @@ def _run_live_pipeline_locked(
                     return {**cached_payload, "fast_cache_hit": True, "inference_ms": 1.0}
 
     report(8, f"Đang tải dữ liệu {symbol} từ cổng dữ liệu thị trường...")
-    raw = yf.download(symbol, period=f"{n_years}y", auto_adjust=True, progress=False)
-    if raw is not None and not raw.empty:
-        if isinstance(raw.columns, pd.MultiIndex):
-            raw.columns = raw.columns.get_level_values(0)
-        df = raw[["Open", "High", "Low", "Close", "Volume"]].copy().reset_index()
-        df = df.rename(columns={df.columns[0]: "Date"})
-        df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None)
-        df = _adjust_unadjusted_vn_splits(df, symbol)
+    is_deri, deri_ssi_sym, deri_meta = _resolve_vn_derivative_symbol(symbol)
+    spot_df = None
+    sym_u = symbol.strip().upper()
+
+    if is_deri:
+        import concurrent.futures
+
+        report(9, f"Đang tải lịch sử đa năm HĐTL {deri_ssi_sym} & chỉ số cơ sở VN30 từ cổng SSI/HNX...")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex_d:
+            f_fut = ex_d.submit(_fetch_ssi_ohlcv_df, deri_ssi_sym, n_years)
+            f_spot = ex_d.submit(_fetch_ssi_ohlcv_df, "VN30", n_years)
+            df_fut = f_fut.result()
+            spot_df = f_spot.result()
+
+        if spot_df is None or len(spot_df) < 120:
+            spot_df = _fetch_vndirect_index_df("VN30", n_years)
+
+        # Với kỳ hạn xa (F2M/F1Q/F2Q) mới niêm yết ít phiên, nối lịch sử liên tục từ VN30F1M và căn khớp mức điểm hiện tại
+        if (df_fut is None or len(df_fut) < 130) and deri_ssi_sym != "VN30F1M":
+            df_f1m = _fetch_ssi_ohlcv_df("VN30F1M", n_years)
+            if df_f1m is not None and len(df_f1m) >= 130:
+                if df_fut is not None and len(df_fut) >= 1:
+                    anchor_ratio = float(df_fut["Close"].iloc[-1]) / max(1e-6, float(df_f1m["Close"].iloc[-1]))
+                    df_fut = df_f1m.copy()
+                    for col_p in ("Open", "High", "Low", "Close"):
+                        df_fut[col_p] = df_fut[col_p] * anchor_ratio
+                else:
+                    df_fut = df_f1m
+
+        if df_fut is None or df_fut.empty:
+            raise ValueError(f"Không tải được dữ liệu lịch sử Phái sinh '{symbol}' từ cổng SSI / HNX.")
+        df = df_fut
+    elif sym_u in ("VNINDEX", "VN30"):
+        df = _fetch_ssi_ohlcv_df(sym_u, n_years)
+        if df is None or df.empty:
+            df = _fetch_vndirect_index_df(sym_u, n_years)
+        if df is None or df.empty:
+            raise ValueError(f"Không tải được dữ liệu lịch sử chỉ số '{symbol}' từ cổng SSI / VNDirect.")
     else:
-        df_vn = _fetch_vndirect_history_df(symbol, n_years)
-        if df_vn is None or df_vn.empty:
-            raise ValueError(f"Không tìm thấy dữ liệu lịch sử cho mã '{symbol}' trên Yahoo Finance và cổng sàn VN.")
-        df = _adjust_unadjusted_vn_splits(df_vn, symbol)
+        raw = yf.download(symbol, period=f"{n_years}y", auto_adjust=True, progress=False)
+        if raw is not None and not raw.empty:
+            if isinstance(raw.columns, pd.MultiIndex):
+                raw.columns = raw.columns.get_level_values(0)
+            df = raw[["Open", "High", "Low", "Close", "Volume"]].copy().reset_index()
+            df = df.rename(columns={df.columns[0]: "Date"})
+            df["Date"] = pd.to_datetime(df["Date"]).dt.tz_localize(None).astype("datetime64[ns]")
+            df = _adjust_unadjusted_vn_splits(df, symbol)
+        else:
+            clean_vn = sym_u[:-3] if sym_u.endswith(".VN") else sym_u
+            df_vn = _fetch_ssi_ohlcv_df(clean_vn, n_years)
+            if df_vn is None or df_vn.empty:
+                df_vn = _fetch_vndirect_history_df(symbol, n_years)
+            if df_vn is None or df_vn.empty:
+                raise ValueError(f"Không tìm thấy dữ liệu lịch sử cho mã '{symbol}' trên Yahoo Finance và cổng sàn VN.")
+            df = _adjust_unadjusted_vn_splits(df_vn, symbol)
 
     payload = run_upgraded_live_forecast_locked(
         symbol=symbol,
@@ -1072,6 +1289,8 @@ def _run_live_pipeline_locked(
         check_cancelled_fn=check_cancelled,
         force_retrain=force_retrain,
         use_macro=use_macro,
+        underlying_spot_df=spot_df,
+        derivative_meta=deri_meta,
     )
     payload = _sanitize_obj(payload)
 
@@ -1938,6 +2157,11 @@ def _extract_ticker_df(raw_df, symbol: str, all_symbols: list):
             return None
         sub = sub.dropna(subset=["Close"]).reset_index()
         sub = sub.rename(columns={sub.columns[0]: "Date"})
+        if "Volume" in sub.columns:
+            vol_num = pd.to_numeric(sub["Volume"], errors="coerce").fillna(0.0)
+            # Với cổ phiếu/hợp đồng có giao dịch khối lượng thực, loại bỏ dòng giữ chỗ ngày nghỉ (Volume == 0) từ Yahoo Finance
+            if int((vol_num > 0).sum()) >= 5:
+                sub = sub[vol_num > 0].reset_index(drop=True)
         sub = _adjust_unadjusted_vn_splits(sub, symbol)
         return sub if len(sub) >= 2 else None
     except Exception:
@@ -1985,16 +2209,21 @@ def _synth_history(last_px: float, chg_pct: float, n_pts: int = 65, seed: int = 
 
 
 def _df_to_history(df, max_pts: int = 90):
-    tail = df.tail(max_pts)
+    tail = df.tail(max_pts + 10)
+    has_pos_vol = False
+    if "Volume" in tail.columns:
+        has_pos_vol = bool((pd.to_numeric(tail["Volume"], errors="coerce").fillna(0.0) > 0).sum() >= 5)
     out = []
     for _, r in tail.iterrows():
         c = _clean_float(r.get("Close"))
         if c is None:
             continue
+        v = _clean_float(r.get("Volume")) or 0.0
+        if has_pos_vol and v <= 0:
+            continue
         op = _clean_float(r.get("Open")) or c
         hi = _clean_float(r.get("High")) or max(op, c)
         lo = _clean_float(r.get("Low")) or min(op, c)
-        v = _clean_float(r.get("Volume")) or 0.0
         dt_str = str(r["Date"])[:10]
         out.append({
             "date": dt_str,
@@ -2004,7 +2233,7 @@ def _df_to_history(df, max_pts: int = 90):
             "close": c,
             "volume": v,
         })
-    return out
+    return out[-max_pts:]
 
 
 def _fetch_vndirect_exchange_data(codes: list[str]) -> tuple[dict, dict]:
@@ -2372,7 +2601,22 @@ def _fetch_ssi_exchange_and_charts(codes: list[str], yf_missing_codes: list[str]
                     hist_pts = cf_pts
             except Exception:
                 pass
-        avg20_bn = round(float(np.mean(cf_vals[-20:])), 1) if cf_vals else val_bn
+        if cf_vals:
+            avg20_bn = round(float(np.mean(cf_vals[-20:])), 1)
+        else:
+            # Ước lượng TB20 giá trị giao dịch từ tỷ lệ doanh số chỉ số (Close * Volume) 20 phiên trước của SSI
+            prior_bars = [p for p in hist_pts[:-1] if (p.get("volume") or 0) > 0 and (p.get("close") or 0) > 0][-20:]
+            cur_bar = hist_pts[-1] if hist_pts else None
+            cur_proxy = (
+                float(cur_bar["close"]) * float(cur_bar["volume"])
+                if (cur_bar and (cur_bar.get("volume") or 0) > 0 and (cur_bar.get("close") or 0) > 0)
+                else (float(val) * float(all_qty) if all_qty > 0 else 0.0)
+            )
+            if len(prior_bars) >= 5 and cur_proxy > 0 and val_bn > 0:
+                mean_proxy_20 = float(np.mean([float(p["close"]) * float(p["volume"]) for p in prior_bars]))
+                avg20_bn = round(val_bn * (mean_proxy_20 / cur_proxy), 1)
+            else:
+                avg20_bn = val_bn
         return out_code, {
             "code": out_code,
             "date": dt_iso,
@@ -2950,59 +3194,35 @@ def _build_market_overview_uncached():
             "benchmark_folder": artifact_map.get(sym),
         })
 
-    # Ưu tiên Chỉ số VN-Index / VN30 chính thức từ sàn; nếu offline thì tính trung thực theo vốn hóa rổ cổ phiếu thực tế
-    tot_w = sum(s["weight"] for s in stocks) or 1
-    w_chg_pct = sum(s["change_pct"] * s["weight"] for s in stocks) / tot_w
+    # Tách bạch tuyệt đối VN-Index (toàn sàn HOSE) và VN30-Index (30 mã vốn hóa lớn) — không thay thế chéo hay giả lập điểm số
     real_vnindex = idx_exchange.get("VNINDEX")
     real_vn30 = idx_exchange.get("VN30")
 
-    if real_vnindex and real_vnindex["price"] > 0 and len(real_vnindex["history"]) >= 5:
-        vn_main_title = "VN-Index"
-        vn_main_level = real_vnindex["price"]
-        vn_main_chg = real_vnindex["change"]
-        vn_main_pct = real_vnindex["change_pct"]
-        vn_main_hist = real_vnindex["history"]
-        vn_main_sub = f"HOSE • GT {real_vnindex['val_bn']:,.1f} tỷ"
-    elif real_vn30 and real_vn30["price"] > 0 and len(real_vn30["history"]) >= 5:
-        vn_main_title = "VN30-Index"
-        vn_main_level = real_vn30["price"]
-        vn_main_chg = real_vn30["change"]
-        vn_main_pct = real_vn30["change_pct"]
-        vn_main_hist = real_vn30["history"]
-        vn_main_sub = f"HOSE • GT {real_vn30['val_bn']:,.1f} tỷ"
+    if real_vnindex and real_vnindex["price"] > 0:
+        vn_level = real_vnindex["price"]
+        vn_chg = real_vnindex["change"]
+        vn_pct = real_vnindex["change_pct"]
+        vn_hist = real_vnindex["history"] or []
+        vn_sub = f"HOSE • GT {real_vnindex['val_bn']:,.1f} tỷ"
     else:
-        valid_hists = [(s["weight"], histories[s["ticker"]]) for s in stocks if len(histories.get(s["ticker"], [])) >= 15]
-        if valid_hists:
-            min_len = min(len(h) for _, h in valid_hists)
-            tw = sum(w for w, _ in valid_hists) or 1.0
-            vn_main_hist = []
-            for i in range(min_len):
-                rel = sum(
-                    w * (h[-min_len + i]["close"] / max(1e-9, h[-min_len]["close"]))
-                    for w, h in valid_hists
-                ) / tw
-                c_idx = round(1250.0 * rel, 2)
-                o_idx = vn_main_hist[-1]["close"] if i > 0 else c_idx
-                vol_sum = sum(int(h[-min_len + i]["volume"]) for _, h in valid_hists)
-                vn_main_hist.append({
-                    "date": valid_hists[0][1][-min_len + i]["date"],
-                    "open": o_idx,
-                    "high": max(o_idx, c_idx),
-                    "low": min(o_idx, c_idx),
-                    "close": c_idx,
-                    "volume": vol_sum,
-                })
-            vn_main_level = vn_main_hist[-1]["close"]
-            prev_lv = vn_main_hist[-2]["close"] if len(vn_main_hist) >= 2 else vn_main_level
-            vn_main_chg = round(vn_main_level - prev_lv, 2)
-            vn_main_pct = round(((vn_main_level - prev_lv) / max(1e-9, prev_lv)) * 100.0, 2)
-        else:
-            vn_main_level = 1250.0
-            vn_main_chg = 0.0
-            vn_main_pct = round(w_chg_pct, 2)
-            vn_main_hist = []
-        vn_main_title = f"Chỉ số Rổ {len(stocks)} mã VN"
-        vn_main_sub = ""
+        vn_level = 0.0
+        vn_chg = 0.0
+        vn_pct = 0.0
+        vn_hist = []
+        vn_sub = "HOSE • Chờ dữ liệu từ cổng sàn"
+
+    if real_vn30 and real_vn30["price"] > 0:
+        vn30_level = real_vn30["price"]
+        vn30_chg = real_vn30["change"]
+        vn30_pct = real_vn30["change_pct"]
+        vn30_hist_card = real_vn30["history"] or []
+        vn30_sub = f"HOSE VN30 • GT {real_vn30['val_bn']:,.1f} tỷ"
+    else:
+        vn30_level = 0.0
+        vn30_chg = 0.0
+        vn30_pct = 0.0
+        vn30_hist_card = []
+        vn30_sub = "HOSE VN30 • Chờ dữ liệu từ cổng sàn"
 
     # Global indices
     global_indices = []
@@ -3088,16 +3308,28 @@ def _build_market_overview_uncached():
 
     index_cards = [
         {
-            "id": "VN30",
-            "title": vn_main_title,
-            "subtitle": vn_main_sub or f"KL {total_vol_m:.1f} triệu • GT {three_val_bn:,.1f} tỷ",
-            "price": vn_main_level,
-            "change": vn_main_chg,
-            "change_pct": round(vn_main_pct, 2),
+            "id": "VNINDEX",
+            "title": "VN-Index",
+            "subtitle": vn_sub,
+            "price": vn_level,
+            "change": vn_chg,
+            "change_pct": round(vn_pct, 2),
             "is_small": False,
-            "spark": [h["close"] for h in vn_main_hist[-28:]],
-            "history": vn_main_hist,
-            "forecast_ticker": "VCB.VN",
+            "spark": [h["close"] for h in vn_hist[-28:]],
+            "history": vn_hist,
+            "forecast_ticker": "VNINDEX",
+        },
+        {
+            "id": "VN30",
+            "title": "VN30-Index",
+            "subtitle": vn30_sub,
+            "price": vn30_level,
+            "change": vn30_chg,
+            "change_pct": round(vn30_pct, 2),
+            "is_small": False,
+            "spark": [h["close"] for h in vn30_hist_card[-28:]],
+            "history": vn30_hist_card,
+            "forecast_ticker": "VN30",
         },
         {
             "id": "VCB.VN",
@@ -3172,9 +3404,9 @@ def _build_market_overview_uncached():
 
     # ================= PHÁI SINH (VN30F & VN100F) =================
     vn30_info = idx_exchange.get("VN30")
-    vn30_spot = round(float(vn30_info["price"]), 2) if vn30_info and vn30_info["price"] > 0 else round(float(vn_main_level), 2)
-    vn30_chg_pct = round(float(vn30_info["change_pct"]), 2) if vn30_info else round(float(vn_main_pct), 2)
-    vn30_hist = vn30_info["history"] if (vn30_info and len(vn30_info.get("history", [])) >= 5) else vn_main_hist
+    vn30_spot = round(float(vn30_info["price"]), 2) if vn30_info and vn30_info["price"] > 0 else round(float(vn30_level), 2)
+    vn30_chg_pct = round(float(vn30_info["change_pct"]), 2) if vn30_info else round(float(vn30_pct), 2)
+    vn30_hist = vn30_info["history"] if (vn30_info and len(vn30_info.get("history", [])) >= 5) else vn30_hist_card
 
     deri_contracts = []
     f1m_hist = []
@@ -3572,8 +3804,16 @@ def _extract_bearer(request: Request) -> str | None:
     return None
 
 
-async def db_status_endpoint(_request: Request):
-    st = await asyncio.to_thread(db_mod.get_db_status)
+async def db_status_endpoint(request: Request):
+    if request.query_params.get("reconnect") in ("1", "true"):
+        st = await asyncio.to_thread(db_mod.reconnect_sqlserver)
+    else:
+        st = await asyncio.to_thread(db_mod.get_db_status)
+    return JSONResponse(st)
+
+
+async def db_reconnect_endpoint(_request: Request):
+    st = await asyncio.to_thread(db_mod.reconnect_sqlserver)
     return JSONResponse(st)
 
 
@@ -3880,8 +4120,9 @@ def _enrich_forecast_history_sync(ticker_filter: str | None = None):
     for m in mkt.get("macro_cross", []):
         latest_px_map[m["ticker"].upper()] = float(m["price"])
     for ic in mkt.get("index_cards", []):
-        if ic.get("id") and ic.get("level"):
-            latest_px_map[str(ic["id"]).upper()] = float(ic["level"])
+        px_ic = ic.get("price") or ic.get("level")
+        if ic.get("id") and px_ic:
+            latest_px_map[str(ic["id"]).upper()] = float(px_ic)
     for cm in mkt.get("commodities", []):
         if cm.get("ticker") and cm.get("price"):
             latest_px_map[str(cm["ticker"]).upper()] = float(cm["price"])
@@ -3975,11 +4216,12 @@ def _build_alert_lookup_sync() -> dict[str, dict]:
         lookup[s["code"].upper()] = info
     for ic in mkt.get("index_cards", []):
         ic_id = str(ic.get("id") or "").upper()
-        if not ic_id or not ic.get("level"):
+        px_ic = ic.get("price") or ic.get("level")
+        if not ic_id or not px_ic:
             continue
         ic_closes = [float(h["close"]) for h in (ic.get("history") or []) if h.get("close")]
         lookup[ic_id] = {
-            "price": float(ic["level"]),
+            "price": float(px_ic),
             "rsi14": _compute_rsi14_from_closes(ic_closes),
             "change_pct": float(ic.get("change_pct") or 0.0),
             "name": ic.get("title") or ic_id,
@@ -4468,6 +4710,7 @@ routes = build_all_routes(
         "copilot_status": copilot_status,
         "copilot_chat": copilot_chat,
         "db_status": db_status_endpoint,
+        "db_reconnect": db_reconnect_endpoint,
         "auth_register": auth_register_endpoint,
         "auth_login": auth_login_endpoint,
         "auth_forgot_password": auth_forgot_password_endpoint,

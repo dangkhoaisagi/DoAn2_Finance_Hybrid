@@ -34,6 +34,7 @@ import {
   MarketOverviewResponse,
   MarketStockItem,
 } from "@/types/finance";
+import { getMarketSessionInfo, MarketSessionInfo } from "@/lib/marketSession";
 import {
   CandlestickTechChart,
   EquityCurveChart,
@@ -326,6 +327,14 @@ export function FireAntHomeTab({
   const [featureTab, setFeatureTab] = useState<ChartFeatureTab>("chart");
   const [copilotInput, setCopilotInput] = useState("");
   const [terminalActiveCode, setTerminalActiveCode] = useState("FPT");
+  const [homeSession, setHomeSession] = useState<MarketSessionInfo | null>(null);
+
+  useEffect(() => {
+    const sync = () => setHomeSession(getMarketSessionInfo(new Date(), "vn_equity"));
+    sync();
+    const id = setInterval(sync, 30000);
+    return () => clearInterval(id);
+  }, []);
 
   // -------------------------------------------------------------------------
   // 3D PERSPECTIVE SCROLL TILT + 2D CURSOR PARALLAX (AUTHENTIC FIREANT HERO)
@@ -818,12 +827,23 @@ export function FireAntHomeTab({
               </span>
               <span>kiểm định Walk-Forward</span>
               <span className="text-slate-300 dark:text-white/20">|</span>
-              <span className="inline-flex items-center gap-1.5">
-                <span className="live-pulse-dot" />
+              <span
+                className="inline-flex items-center gap-1.5"
+                title={homeSession ? `${homeSession.statusLabel} · ${homeSession.detailLabel}` : "Trực tuyến"}
+              >
+                {!homeSession || homeSession.tone === "open" ? (
+                  <span className="live-pulse-dot" />
+                ) : homeSession.tone === "lunch" ? (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-amber-400 shadow-[0_0_6px_rgba(251,191,36,0.75)]" />
+                ) : homeSession.tone === "after_hours" ? (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-sky-400 shadow-[0_0_6px_rgba(56,189,248,0.65)]" />
+                ) : (
+                  <span className="h-2 w-2 shrink-0 rounded-full bg-slate-400 dark:bg-slate-500" />
+                )}
                 <strong className="text-slate-900 dark:text-white">
                   {allLiveStocks.length} mã 3 sàn
                 </strong>{" "}
-                trực tuyến
+                {homeSession ? homeSession.statusLabel : "trực tuyến"}
               </span>
               <span className="text-slate-300 dark:text-white/20">|</span>
               <button
@@ -1152,9 +1172,7 @@ export function FireAntHomeTab({
                             </div>
                             <div className="text-right">
                               <div className="font-mono text-base font-extrabold text-slate-900 dark:text-white">
-                                {activeTerminalStock.price.toLocaleString(
-                                  "vi-VN"
-                                )}
+                                {fmtPrice(activeTerminalStock.price, false)}
                               </div>
                               <div
                                 className={`font-mono text-[11px] font-bold ${
@@ -1232,7 +1250,7 @@ export function FireAntHomeTab({
                                 {activeTerminalStock.foreign_net_bn >= 0
                                   ? "+"
                                   : ""}
-                                {activeTerminalStock.foreign_net_bn.toFixed(1)}T
+                                {activeTerminalStock.foreign_net_bn.toFixed(1)} tỷ
                               </div>
                             </div>
                             <div className="rounded-lg bg-white/80 py-1 dark:bg-white/[0.03]">
@@ -2112,7 +2130,7 @@ export function FireAntHomeTab({
                   <span className="font-mono font-bold text-emerald-400">
                     {btHyb
                       ? `${btHyb["Total_Return_%"] >= 0 ? "+" : ""}${btHyb["Total_Return_%"].toFixed(2)}%`
-                      : "+37.91%"}
+                      : "+36.59%"}
                   </span>{" "}
                   ({retDiff >= 0 ? "+" : ""}
                   {retDiff.toFixed(2)}% so với Buy &amp; Hold).
@@ -2319,7 +2337,7 @@ export function FireAntHomeTab({
                         t: p.title || p.content,
                       }))
                     : [
-                        { u: "VCB.VN", c: "+37.91%", t: "MAPE kiểm định 1.18%" },
+                        { u: "VCB.VN", c: "+36.59%", t: "MAPE kiểm định 1.05%" },
                         { u: "GC=F", c: "+38.73%", t: "MAPE kiểm định 1.17%" },
                         { u: "EURUSD=X", c: "+8.40%", t: "MAPE kiểm định 0.32%" },
                       ]
@@ -2381,7 +2399,7 @@ export function FireAntHomeTab({
                       className="flex items-center justify-between rounded-lg bg-white/[0.04] px-2.5 py-1.5"
                     >
                       <span className="font-bold">{s.code}</span>
-                      <span>{s.price.toLocaleString("vi-VN")}</span>
+                      <span>{fmtPrice(s.price, false)}</span>
                       <span
                         className={
                           s.change_pct >= 0
@@ -2570,9 +2588,9 @@ export function FireAntHomeTab({
                 </p>
                 <ul className="space-y-2.5 text-xs text-slate-200 sm:text-sm">
                   {[
-                    `Lợi nhuận Hybrid AI trên ${summary.ticker}: ${btHyb ? `${btHyb["Total_Return_%"] >= 0 ? "+" : ""}${btHyb["Total_Return_%"].toFixed(2)}%` : "+37.91%"}`,
+                    `Lợi nhuận Hybrid AI trên ${summary.ticker}: ${btHyb ? `${btHyb["Total_Return_%"] >= 0 ? "+" : ""}${btHyb["Total_Return_%"].toFixed(2)}%` : "+36.59%"}`,
                     `Vượt trội ${retDiff >= 0 ? "+" : ""}${retDiff.toFixed(2)}% so với chiến lược Buy & Hold truyền thống`,
-                    `Sharpe Ratio đạt ${btHyb?.Sharpe_Ratio.toFixed(2) || "1.13"} với Max Drawdown kiểm soát ở ${btHyb?.["Max_Drawdown_%"].toFixed(2) || "-8.40"}%`,
+                    `Sharpe Ratio đạt ${btHyb?.Sharpe_Ratio.toFixed(2) || "1.05"} với Max Drawdown kiểm soát ở ${btHyb?.["Max_Drawdown_%"].toFixed(2) || "-16.08"}%`,
                     "Hỗ trợ tùy chỉnh vốn khởi điểm, phí giao dịch và ngưỡng kích hoạt lệnh",
                   ].map((b) => (
                     <li key={b} className="flex items-start gap-2">

@@ -85,6 +85,7 @@ export default function CommunityTab({
   authUser,
   authToken,
   dbStatus,
+  onDbStatusChange,
   liveResult,
   onOpenAuth,
   onSelectStock,
@@ -94,6 +95,7 @@ export default function CommunityTab({
   authUser: AuthUser | null;
   authToken: string | null;
   dbStatus: DbStatus | null;
+  onDbStatusChange?: (status: DbStatus) => void;
   liveResult?: LiveForecastResponse | null;
   onOpenAuth: () => void;
   onSelectStock: (stock: MarketStockItem) => void;
@@ -101,6 +103,7 @@ export default function CommunityTab({
 }) {
   const [posts, setPosts] = useState<CommunityPost[]>([]);
   const [loading, setLoading] = useState<boolean>(true);
+  const [reconnecting, setReconnecting] = useState<boolean>(false);
   const [localDbInfo, setLocalDbInfo] = useState<DbStatus | null>(dbStatus);
 
   const [feedFilter, setFeedFilter] = useState<"hot" | "latest" | "bullish" | "saved">("latest");
@@ -153,6 +156,22 @@ export default function CommunityTab({
   useEffect(() => {
     loadPosts();
   }, [loadPosts]);
+
+  const handleDbReconnect = useCallback(async () => {
+    setReconnecting(true);
+    try {
+      const res = await fetch("/api/db/reconnect", { method: "POST" });
+      if (res.ok) {
+        const st: DbStatus = await res.json();
+        setLocalDbInfo(st);
+        onDbStatusChange?.(st);
+      }
+      await loadPosts();
+    } catch {
+    } finally {
+      setReconnecting(false);
+    }
+  }, [loadPosts, onDbStatusChange]);
 
   const stockByCode = useMemo(() => {
     const m = new Map<string, MarketStockItem>();
@@ -353,21 +372,39 @@ export default function CommunityTab({
         {/* Thẻ Trạng thái Kết nối SQL Server */}
         <div className="bento-card rounded-2xl border border-slate-200/90 bg-white/90 p-4 dark:border-white/[0.08] dark:bg-obsidian-900/95">
           <div className="flex items-center justify-between">
-            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-500">
+            <span
+              className={`inline-flex items-center gap-1.5 text-xs font-bold ${
+                activeDb?.is_sqlserver ? "text-emerald-500" : "text-amber-500"
+              }`}
+            >
               <Database className="h-3.5 w-3.5" />
-              {activeDb?.is_sqlserver ? "SQL Server Live" : "CSDL Nội bộ"}
+              {activeDb?.is_sqlserver ? "SQL Server Live" : "CSDL Nội bộ (Dự phòng)"}
             </span>
             <button
-              onClick={loadPosts}
-              title="Tải lại từ Database"
-              className="text-slate-400 hover:text-sky-400"
+              onClick={activeDb?.is_sqlserver ? loadPosts : handleDbReconnect}
+              disabled={reconnecting}
+              title={activeDb?.is_sqlserver ? "Tải lại từ Database" : "Thử đánh thức & kết nối lại Azure SQL"}
+              className="text-slate-400 hover:text-sky-400 disabled:opacity-50"
             >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${loading || reconnecting ? "animate-spin" : ""}`} />
             </button>
           </div>
-          <div className="mt-1 font-mono text-[11px] text-slate-500 dark:text-slate-400">
-            {activeDb?.label || "Azure SQL • Finance_Hybrid_DB"}
+          <div className="mt-1 font-mono text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+            {reconnecting
+              ? "Đang đánh thức & kết nối lại Azure SQL (tối đa ~60 giây)..."
+              : activeDb?.label || "Azure SQL • Finance_Hybrid_DB"}
           </div>
+          {!activeDb?.is_sqlserver && (
+            <button
+              type="button"
+              onClick={handleDbReconnect}
+              disabled={reconnecting}
+              className="mt-2.5 flex w-full items-center justify-center gap-1.5 rounded-xl border border-amber-500/35 bg-amber-500/10 px-3 py-1.5 text-[11px] font-bold text-amber-600 transition hover:bg-amber-500/20 disabled:cursor-not-allowed disabled:opacity-60 dark:text-amber-400"
+            >
+              <RefreshCw className={`h-3 w-3 ${reconnecting ? "animate-spin" : ""}`} />
+              <span>{reconnecting ? "Đang kết nối lại..." : "Kết nối lại SQL Server"}</span>
+            </button>
+          )}
         </div>
 
         <div className="bento-card rounded-2xl border border-slate-200/90 bg-white/90 p-4 dark:border-white/[0.08] dark:bg-obsidian-900/95">

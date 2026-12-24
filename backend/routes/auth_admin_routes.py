@@ -6,6 +6,7 @@ from starlette.routing import Route
 def get_auth_admin_routes(handlers: dict) -> list[Route]:
     return [
         Route("/api/db/status", handlers["db_status"], methods=["GET"]),
+        Route("/api/db/reconnect", handlers["db_reconnect"], methods=["POST"]),
         Route("/api/auth/register", handlers["auth_register"], methods=["POST"]),
         Route("/api/auth/login", handlers["auth_login"], methods=["POST"]),
         Route("/api/auth/forgot-password", handlers["auth_forgot_password"], methods=["POST"]),
